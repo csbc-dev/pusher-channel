@@ -296,13 +296,15 @@ describe("PusherChannelCore with the real pusher-js", () => {
     expect(server.subscribers("private-orders.1")).toBe(0);
   });
 
-  it("authorizes a later holder of a held channel only under another identity", async () => {
-    await subscribed("private-orders.1", { authHeaders: { "X-User": "1" } });
-    await subscribed("private-orders.1", { authHeaders: { "X-User": "1" } });
+  it("authorizes a later holder of a held channel only under another identity, which is never sent", async () => {
+    await subscribed("private-orders.1", { identity: "first-user" });
+    await subscribed("private-orders.1", { identity: "first-user" });
     expect(server.authRequests).toHaveLength(1);
 
-    await subscribed("private-orders.1", { authHeaders: { "X-User": "2" } });
+    await subscribed("private-orders.1", { identity: "second-user" });
     expect(server.authRequests).toHaveLength(2);
+    expect(server.raw.join()).toContain("private-orders.1");
+    expect(server.raw.join()).not.toMatch(/(first|second)-user/);
   });
 
   it("surfaces a refused connection with its protocol code and stops", async () => {

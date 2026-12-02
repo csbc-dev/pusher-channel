@@ -105,6 +105,10 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   get authEndpoint(): string { return this._read("auth-endpoint"); }
   set authEndpoint(value: string | null) { this._write("auth-endpoint", value); }
 
+  /** Names the current user, to separate sockets. Never sent. */
+  get identity(): string { return this._read("identity"); }
+  set identity(value: string | number | null) { this._write("identity", value); }
+
   get channel(): string { return this._read("channel"); }
   set channel(value: string | null) { this._write("channel", value); }
 
@@ -191,6 +195,7 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
     if (this.path) options.path = this.path;
     if (this.cluster) options.cluster = this.cluster;
     if (this.authEndpoint) options.authEndpoint = this.authEndpoint;
+    if (this.identity) options.identity = this.identity;
     if (this._authHeaders) options.authHeaders = this._authHeaders;
     if (this._authorizer) options.authorizer = this._authorizer;
     this._core.subscribe(options);

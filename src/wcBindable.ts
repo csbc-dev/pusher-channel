@@ -39,6 +39,7 @@ export const SHELL_INPUTS: IWcBindableInput[] = [
   { name: "path", attribute: "path" },
   { name: "cluster", attribute: "cluster" },
   { name: "authEndpoint", attribute: "auth-endpoint" },
+  { name: "identity", attribute: "identity" },
   { name: "channel", attribute: "channel" },
   { name: "events", attribute: "events" },
   { name: "manual", attribute: "manual" },

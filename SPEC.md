@@ -48,9 +48,9 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 ## 5. Connection sharing
 
-5.1 The connection identity consists of the application key, host, port, scheme, path, cluster, authorization endpoint, authorization headers and authorizer. Requests with different identities MUST NOT share a socket. The session cookie is not visible to script and therefore not part of the identity (§7.7).
+5.1 The connection identity consists of the application key, host, port, scheme, path, cluster, authorization endpoint, authorization headers, authorizer and `identity`. Requests with different connection identities MUST NOT share a socket. The session cookie is not visible to script and therefore not part of it (§7.7).
 
-5.2 Requests with the same identity MUST share one socket; requests for the same channel on it MUST share one subscription.
+5.2 Requests with the same connection identity MUST share one socket; requests for the same channel on it MUST share one subscription.
 
 5.3 A channel MUST be unsubscribed when its last holder leaves, and MUST NOT be resubscribed by a later reconnect. `pusher-js` does not guarantee this for a subscription cancelled while pending.
 
@@ -80,4 +80,4 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 7.6 A private or presence subscription is authorized once per socket, and MUST be authorized again on every new socket. Until then, a permission withdrawn on the server does not affect it.
 
-7.7 Joining a held channel does not authorize again (§5.2). When the user changes without a page load, the application MUST change the connection identity of its subscriptions, for example with an `authHeaders` entry that differs per user.
+7.7 Joining a held channel does not authorize again (§5.2). When the user changes without a page load, the application MUST change the connection identity of its subscriptions, and not before the new session is in place. `identity` exists for this; the component MUST NOT send it.

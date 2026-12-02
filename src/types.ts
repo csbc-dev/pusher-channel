@@ -133,6 +133,11 @@ export interface PusherConnectionOptions {
   authHeaders?: Readonly<Record<string, string>>;
   authorizer?: ChannelAuthorizer;
   /**
+   * Names the current user, in place of the session cookie, which script
+   * cannot see. Part of the connection identity; never sent.
+   */
+  identity?: string;
+  /**
    * Returns the CSRF header that may be sent to `endpoint`, or `null`. Called
    * for every authorization request so a rotated token is picked up, unless
    * `authHeaders` already has a CSRF header. Not part of the connection

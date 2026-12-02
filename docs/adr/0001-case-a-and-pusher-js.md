@@ -33,7 +33,12 @@ The server decides once per subscription and socket. A signature has no expiry, 
 - The equivalent of hosted Pusher Channels requires user authentication (`signin`), which is out of scope.
 - A Core on the server (Case B) could end one subscription at once. An application in which access must end within seconds should reconsider this decision.
 
-A change of user meets the same limit. Script cannot see the session cookie, so it is not part of the connection identity. After a login or logout without a page load, a subscription that is still held remains authorized for the previous user, and an element that joins it is not authorized again. SPEC 7.6 and 7.7 state what follows for applications.
+A change of user meets the same limit. Script cannot see the session cookie, so it is not part of the connection identity. After a login or logout without a page load, a subscription that is still held remains authorized for the previous user, and an element that joins it is not authorized again. The application therefore names the user in the `identity` input, which separates sockets and is never sent. The application also has to notice a change made in another tab. SPEC 7.6 and 7.7 state what follows for applications.
+
+Rejected ways to separate users without that input:
+
+- **Comparing the `XSRF-TOKEN` cookie.** Laravel encrypts it anew for every response, so its value also changes when the user does not.
+- **An `authHeaders` entry.** It works, but sends the server a user name that it must not trust.
 
 ### Consequences
 
@@ -65,4 +70,3 @@ Case A needs only the static declaration of wc-bindable, not its code. `@wc-bind
 
 - Sharing a socket with an existing Laravel Echo instance. Both sides would unsubscribe each other's channels.
 - Cross-origin authorization with cookies (Sanctum SPA on another subdomain). `authorizer` covers it today.
-- An input that names the connection identity, so that a change of user separates sockets without the `authHeaders` entry of SPEC 7.7.

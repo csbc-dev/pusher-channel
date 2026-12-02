@@ -75,6 +75,7 @@ A rejected token appears as `error.status === 419`. That response sets no new co
 | `cluster` | `cluster` | Cluster of hosted Pusher Channels |
 | `events` | `events` | Whitespace-separated event names to deliver. Empty delivers all |
 | `authEndpoint` | `auth-endpoint` | Defaults to `/broadcasting/auth`. Redirects are not followed |
+| `identity` | `identity` | Any name for the current user, such as the user id, to keep users on separate sockets. Never sent. See [When access changes](#when-access-changes) |
 | `manual` | `manual` | Do not subscribe until `subscribe()` is called |
 | `authHeaders` | — | Extra headers for the authorization request |
 | `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request |
@@ -115,14 +116,21 @@ Connection errors concern the socket, so every element sharing it reports them. 
 
 ## Connection sharing
 
-Elements with the same endpoint and credentials share one socket, and elements on the same channel share one subscription. Different `authHeaders` or `authorizer` values use separate sockets. An unused socket closes after one second.
+Elements with the same endpoint and credentials share one socket, and elements on the same channel share one subscription. Different `authHeaders`, `authorizer` or `identity` values use separate sockets. An unused socket closes after one second.
 
 ## When access changes
 
 The server decides once per subscription and socket. The protocol cannot end a single subscription later.
 
 - **Permission withdrawn:** it takes effect at the next connection. If that is too late, broadcast only identifiers and fetch the data through requests your server authorizes.
-- **User changed without a page load:** subscriptions still held keep the authorization of the previous user, and elements that join them are not authorized again. Reload the page, or give the elements a header that differs per user, such as `authHeaders = { "X-User": id }`. The server can ignore it; elements with different headers never share a socket.
+- **User changed without a page load:** subscriptions still held keep the authorization of the previous user, and elements that join them are not authorized again. Reload the page, or change `identity` on every element after the login or logout request has completed:
+
+  ```js
+  const user = await logIn(); // from here on the browser sends the new session cookie
+  element.identity = user.id; // null after a logout
+  ```
+
+  Each element then leaves the old subscription and is authorized again. `identity` itself grants nothing: the server still decides by the cookie. A change made in another tab has to be noticed by the application.
 
 ## Not supported
 

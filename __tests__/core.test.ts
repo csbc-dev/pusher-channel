@@ -104,6 +104,7 @@ describe("PusherChannelCore", () => {
       const distinct = [
         {}, { authorizer: a }, { authorizer: b }, { authHeaders: { A: "1" } }, { port: 1 },
         { scheme: "http" as const }, { path: "/x" }, { cluster: "eu" }, { authEndpoint: "/x" },
+        { identity: "1" }, { identity: "2" },
       ].map(key);
       expect(new Set(distinct).size).toBe(distinct.length);
     });

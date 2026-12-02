@@ -41,7 +41,7 @@ On Windows, start vitest from a path with an upper-case drive letter (`C:\...`).
 - **The socket id comparison in `_authorize()`.** Without it a late answer sends a signature for a dead socket.
 - **`_setMessage()` does not deduplicate.** Two equal payloads are two messages.
 - **Pool entries are never deleted.** `pusher-js` clients cannot be destroyed; reusing them bounds their number.
-- **`csrfHeader` is not part of `connectionKey()`**, and everything else that affects identity is, except the session cookie, which script cannot see (SPEC 7.7). Adding an authentication option means adding it to the key.
+- **`csrfHeader` is not part of `connectionKey()`**, and everything else that affects identity is, except the session cookie, which script cannot see; `identity` stands in for it and is never sent (SPEC 7.7). Adding an authentication option means adding it to the key.
 - **Only one CSRF header is sent**, from the cookie before the meta tag. Laravel reads `X-CSRF-TOKEN` first, so sending both lets a stale meta tag defeat a fresh cookie.
 - **`self.origin`, not `location.origin`.** Only the former is opaque in a sandboxed frame, where reading cookies throws. happy-dom lacks it, so the tests stub it.
 - **`redirect: "error"` in `authorizeChannel.ts`.** A redirect would carry the headers to an origin that was not checked (SPEC 7.3).

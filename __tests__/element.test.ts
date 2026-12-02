@@ -83,7 +83,9 @@ describe("<pusher-channel>", () => {
 
   it("reflects properties to attributes and removes them on null", () => {
     const element = document.createElement("pusher-channel") as PusherChannel;
-    const names = ["appKey", "host", "scheme", "path", "cluster", "authEndpoint", "channel", "events"] as const;
+    const names = [
+      "appKey", "host", "scheme", "path", "cluster", "authEndpoint", "identity", "channel", "events",
+    ] as const;
     for (const name of names) {
       expect(element[name]).toBe("");
       element[name] = "v";
@@ -102,7 +104,7 @@ describe("<pusher-channel>", () => {
     expect(element.hasAttribute("manual")).toBe(false);
   });
 
-  it("stays idle without an error while the identity is incomplete", async () => {
+  it("stays idle without an error while the channel is missing", async () => {
     const element = await mount({ channel: "" });
     expect(element.error).toBeNull();
     expect(FakePusher.instances).toHaveLength(0);
@@ -226,6 +228,26 @@ describe("<pusher-channel>", () => {
     await flush();
     expect(FakePusher.instances).toHaveLength(3);
     expect(element.authHeaders).toBeNull();
+  });
+
+  it("leaves the previous user's socket and data when identity changes", async () => {
+    const element = await mount({ identity: "1" });
+    const channel = FakePusher.last.channels.get("orders")!;
+    channel.succeed();
+    channel.emit("E", "for user 1");
+    expect(element.message).not.toBeNull();
+
+    element.identity = 2;
+    await flush();
+    expect(element.getAttribute("identity")).toBe("2");
+    expect(element).toMatchObject({ subscribed: false, message: null });
+    expect(FakePusher.instances).toHaveLength(2);
+    expect(FakePusher.instances[0].channels.size).toBe(0);
+
+    element.identity = undefined as never;
+    await flush();
+    expect(element.hasAttribute("identity")).toBe(false);
+    expect(FakePusher.instances).toHaveLength(3);
   });
 
   describe("CSRF header", () => {

@@ -25,6 +25,8 @@ export class FakePusherServer {
   readonly authRequests: { headers: IncomingMessage["headers"]; body: URLSearchParams }[] = [];
   /** Every frame received, in order, as `event channel`. */
   readonly frames: string[] = [];
+  /** Everything received, unparsed, to assert what is never sent. */
+  readonly raw: string[] = [];
   totalConnections = 0;
   /** Override the authorization response; `null` signs normally. */
   onAuth: ((channel: string) => Promise<{ status: number; body: string; location?: string } | null>) | null = null;
@@ -43,6 +45,7 @@ export class FakePusherServer {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
       req.on("end", async () => {
+        this.raw.push(req.url!, ...req.rawHeaders, raw);
         const body = new URLSearchParams(raw);
         this.authRequests.push({ headers: req.headers, body });
         const channel = body.get("channel_name")!;
@@ -101,6 +104,7 @@ export class FakePusherServer {
 
   private _accept(socket: WebSocket, req: IncomingMessage): void {
     this.totalConnections++;
+    this.raw.push(req.url!, ...req.rawHeaders);
     const connection: Connection = {
       socketId: `1.${this._nextSocket++}`,
       socket,
@@ -112,7 +116,10 @@ export class FakePusherServer {
     }
     this.connections.add(connection);
     socket.on("close", () => this.connections.delete(connection));
-    socket.on("message", (raw) => this._receive(connection, JSON.parse(String(raw))));
+    socket.on("message", (raw) => {
+      this.raw.push(String(raw));
+      this._receive(connection, JSON.parse(String(raw)));
+    });
     this._send(connection, "pusher:connection_established", {
       socket_id: connection.socketId,
       activity_timeout: 30,

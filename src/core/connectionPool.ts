@@ -60,6 +60,7 @@ export function connectionKey(options: PusherConnectionOptions): string {
     options.authEndpoint ?? "",
     Object.entries(options.authHeaders ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
     authorizerId(options.authorizer),
+    options.identity ?? "",
   ]);
 }
 
