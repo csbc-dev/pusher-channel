@@ -1,0 +1,261 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isWcBindable } from "@wc-bindable/core";
+import { bootstrapPusherChannel } from "../src/bootstrapPusherChannel.js";
+import { PusherChannel } from "../src/components/PusherChannel.js";
+import { LINGER_MS } from "../src/core/connectionPool.js";
+import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
+
+bootstrapPusherChannel();
+
+describe("<pusher-channel>", () => {
+  let appKey: string;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakePusher.instances = [];
+    vi.stubGlobal("Pusher", FakePusher);
+    appKey = uniqueKey();
+  });
+
+  afterEach(async () => {
+    document.body.innerHTML = "";
+    document.head.innerHTML = "";
+    await flush();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function mount(attributes: Record<string, string> = {}): Promise<PusherChannel> {
+    const element = document.createElement("pusher-channel") as PusherChannel;
+    const all = { "app-key": appKey, host: "ws.test", channel: "orders", ...attributes };
+    for (const [name, value] of Object.entries(all)) element.setAttribute(name, value);
+    document.body.append(element);
+    await flush();
+    return element;
+  }
+
+  it("is wc-bindable and keeps credentials out of attributes", () => {
+    expect(isWcBindable(document.createElement("pusher-channel"))).toBe(true);
+    const inputs = PusherChannel.wcBindable.inputs!;
+    for (const name of ["authHeaders", "authorizer"]) {
+      expect(inputs.find((input) => input.name === name)).toEqual({ name });
+    }
+  });
+
+  it("subscribes on connect and reflects Core state", async () => {
+    const element = await mount();
+    const channel = FakePusher.last.channels.get("orders")!;
+    const bubbled = vi.fn();
+    document.body.addEventListener("pusher-channel:message", bubbled, { once: true });
+    channel.succeed();
+    channel.emit("E", 1);
+    expect(element).toMatchObject({
+      connectionState: "connecting", subscribed: true, message: { event: "E", data: 1 },
+      members: [], me: null, error: null,
+    });
+    expect(bubbled).toHaveBeenCalledOnce();
+  });
+
+  it("passes every input to the client", async () => {
+    const element = document.createElement("pusher-channel") as PusherChannel;
+    Object.assign(element, {
+      appKey, host: "ws.test", port: 8080, scheme: "http", path: "/p", cluster: "eu",
+      authEndpoint: "/auth", channel: "orders", events: " A  B ",
+      authHeaders: { A: "1" }, authorizer: async () => ({ auth: "" }),
+    });
+    document.body.append(element);
+    await flush();
+    expect(FakePusher.last.options).toMatchObject({
+      wsHost: "ws.test", wsPort: 8080, forceTLS: false, wsPath: "/p", cluster: "eu",
+    });
+    const channel = FakePusher.last.channels.get("orders")!;
+    channel.emit("C", 1);
+    expect(element.message).toBeNull();
+    channel.emit("B", 1);
+    expect(element.message?.event).toBe("B");
+  });
+
+  it("connects to a hosted cluster without a host", async () => {
+    await mount({ host: "", cluster: "ap3" });
+    expect(FakePusher.last.options.cluster).toBe("ap3");
+    expect(FakePusher.last.options).not.toHaveProperty("wsHost");
+  });
+
+  it("reflects properties to attributes and removes them on null", () => {
+    const element = document.createElement("pusher-channel") as PusherChannel;
+    const names = ["appKey", "host", "scheme", "path", "cluster", "authEndpoint", "channel", "events"] as const;
+    for (const name of names) {
+      expect(element[name]).toBe("");
+      element[name] = "v";
+      expect(element[name]).toBe("v");
+      element[name] = null;
+      expect(element[name]).toBe("");
+    }
+    expect(element.port).toBeNull();
+    element.port = "80";
+    expect(element.port).toBe(80);
+    element.port = undefined as never;
+    expect(element.hasAttribute("port")).toBe(false);
+    element.manual = true;
+    expect(element.manual).toBe(true);
+    element.manual = false;
+    expect(element.hasAttribute("manual")).toBe(false);
+  });
+
+  it("stays idle without an error while the identity is incomplete", async () => {
+    const element = await mount({ channel: "" });
+    expect(element.error).toBeNull();
+    expect(FakePusher.instances).toHaveLength(0);
+    element.channel = "orders";
+    await flush();
+    expect(FakePusher.instances).toHaveLength(1);
+  });
+
+  it("reports an unusable port", async () => {
+    const element = await mount({ port: "abc" });
+    expect(element.error?.code).toBe("PUSHER_CHANNEL_INVALID_OPTIONS");
+  });
+
+  it("stamps attributes one by one without opening intermediate sockets", async () => {
+    const element = await mount();
+    element.setAttribute("port", "1");
+    element.setAttribute("port", "2");
+    await flush();
+    expect(FakePusher.instances.map((client) => client.options.wsPort)).toEqual([undefined, 2]);
+  });
+
+  it("survives a move without resubscribing", async () => {
+    const element = await mount();
+    const channel = FakePusher.last.channels.get("orders")!;
+    channel.succeed();
+    const changed = vi.fn();
+    element.addEventListener("pusher-channel:subscribed-changed", changed);
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    parent.append(element);
+    await flush();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("releases the socket when removed", async () => {
+    const element = await mount();
+    element.remove();
+    await flush();
+    vi.advanceTimersByTime(LINGER_MS);
+    expect(FakePusher.last.disconnects).toBe(1);
+  });
+
+  it("keeps the socket across a view swap", async () => {
+    const element = await mount();
+    element.remove();
+    await mount();
+    vi.advanceTimersByTime(LINGER_MS * 2);
+    expect(FakePusher.instances).toHaveLength(1);
+    expect(FakePusher.last.disconnects).toBe(0);
+  });
+
+  it("honours manual, the commands, and resets them on removal", async () => {
+    const element = await mount({ manual: "" });
+    expect(FakePusher.instances).toHaveLength(0);
+    element.subscribe();
+    await flush();
+    const channel = FakePusher.last.channels.get("orders")!;
+    channel.succeed();
+    element.unsubscribe();
+    await flush();
+    expect(element.subscribed).toBe(false);
+
+    element.subscribe();
+    await flush();
+    element.remove();
+    await flush();
+    document.body.append(element);
+    await flush();
+    expect(element.connectionState).toBe("initialized");
+  });
+
+  it("retries a failed subscription on subscribe()", async () => {
+    const element = await mount();
+    FakePusher.last.channels.get("orders")!.emit("pusher:subscription_error", {});
+    expect(element.error).not.toBeNull();
+    element.subscribe();
+    await flush();
+    expect(element.error).toBeNull();
+    FakePusher.last.channels.get("orders")!.succeed();
+    expect(element.subscribed).toBe(true);
+  });
+
+  it("forwards send()", async () => {
+    const element = await mount({ channel: "private-x" });
+    const channel = FakePusher.last.channels.get("private-x")!;
+    channel.succeed();
+    element.send("client-a", 1);
+    expect(channel.triggered).toEqual([["client-a", 1]]);
+  });
+
+  it("adopts properties set before the element was upgraded", async () => {
+    const element = document.createElement("pusher-channel") as PusherChannel;
+    element.setAttribute("app-key", appKey);
+    element.setAttribute("host", "ws.test");
+    Object.defineProperty(element, "channel", {
+      value: "orders", writable: true, configurable: true, enumerable: true,
+    });
+    document.body.append(element);
+    await flush();
+    expect(element.getAttribute("channel")).toBe("orders");
+    expect(FakePusher.last.channels.has("orders")).toBe(true);
+  });
+
+  it("uses authHeaders and authorizer as part of the connection identity", async () => {
+    const element = await mount();
+    const headers = { Authorization: "Bearer 1" };
+    element.authHeaders = headers;
+    headers.Authorization = "mutated";
+    expect(element.authHeaders).toEqual({ Authorization: "Bearer 1" });
+    await flush();
+    expect(FakePusher.instances).toHaveLength(2);
+
+    const authorizer = async () => ({ auth: "" });
+    element.authorizer = authorizer;
+    expect(element.authorizer).toBe(authorizer);
+    await flush();
+    expect(FakePusher.instances).toHaveLength(3);
+
+    element.authHeaders = null;
+    element.authorizer = null;
+    await flush();
+    expect(FakePusher.instances).toHaveLength(3);
+    expect(element.authHeaders).toBeNull();
+  });
+
+  describe("CSRF token", () => {
+    async function headersFor(attributes: Record<string, string>): Promise<Headers> {
+      const fetchMock = vi.fn(async (_url: string, _init: any) => new Response("{}"));
+      vi.stubGlobal("fetch", fetchMock);
+      await mount({ channel: "private-x", ...attributes });
+      FakePusher.last.options.channelAuthorization.customHandler(
+        { socketId: "1.1", channelName: "private-x" }, () => {},
+      );
+      await flush();
+      return fetchMock.mock.calls[0][1].headers;
+    }
+
+    beforeEach(() => {
+      document.head.innerHTML = '<meta name="csrf-token" content="tok">';
+    });
+
+    it("is sent to a same-origin endpoint", async () => {
+      expect((await headersFor({})).get("x-csrf-token")).toBe("tok");
+    });
+
+    it("is never sent to another origin", async () => {
+      const headers = await headersFor({ "auth-endpoint": "https://evil.test/auth" });
+      expect(headers.has("x-csrf-token")).toBe(false);
+    });
+
+    it("is optional", async () => {
+      document.head.innerHTML = "";
+      expect((await headersFor({})).has("x-csrf-token")).toBe(false);
+    });
+  });
+});

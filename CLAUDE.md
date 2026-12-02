@@ -1,0 +1,52 @@
+# CLAUDE.md
+
+`@csbc-dev/pusher-channel` is a member of the csbc-dev family. Background: [wc-bindable-protocol](https://github.com/wc-bindable-protocol/wc-bindable-protocol/blob/main/SPEC.md) (how state is declared) and [csbc-dev/arch](https://github.com/csbc-dev/arch/blob/main/README.md) (Core / Shell separation).
+
+## Position
+
+**Case A**: the Core runs in the browser and the Shell is thin. Authority over who may subscribe stays with the application server, which signs each private subscription. See [docs/adr/0001-case-a-and-pusher-js.md](docs/adr/0001-case-a-and-pusher-js.md).
+
+The contract is [SPEC.md](SPEC.md). Change it before changing behaviour.
+
+## Layout
+
+```
+src/
+├── index.ts                    Browser barrel
+├── bootstrapPusherChannel.ts   Config + registration
+├── wcBindable.ts               Frozen declarations (Core and Shell)
+├── components/PusherChannel.ts <pusher-channel> (Shell)
+├── core/PusherChannelCore.ts   Subscription state machine (Core, DOM-free)
+├── core/connectionPool.ts      Shared sockets and channel reference counts
+├── core/authorizeChannel.ts    /broadcasting/auth request
+├── core/loadPusher.ts          Finds the Pusher constructor
+└── auto/                       Side-effect entry, shipped as is (not built by tsc)
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `npm run build` | `tsc` to `dist/` |
+| `npm run typecheck` | Sources and tests |
+| `npm test` | Unit tests (happy-dom, fake client) |
+| `npm run test:coverage` | Unit tests with a 100% threshold |
+| `npm run test:integration` | Real `pusher-js` against an in-process protocol server |
+
+On Windows, start vitest from a path with an upper-case drive letter (`C:\...`). With `c:\...` the suites fail to load with `Cannot read properties of undefined (reading 'config')`.
+
+## Do not "fix" these
+
+- **`_sweep()` in `connectionPool.ts` looks redundant** next to `client.unsubscribe()`. It is not: `pusher-js` forgets a cancellation on reconnect and resubscribes the channel. It must run on `state_change`, which fires before `connected`.
+- **The socket id comparison in `_authorize()`.** Without it a late answer sends a signature for a dead socket.
+- **`_setMessage()` does not deduplicate.** Two equal payloads are two messages.
+- **Pool entries are never deleted.** `pusher-js` clients cannot be destroyed; reusing them bounds their number.
+- **`csrfToken` is not part of `connectionKey()`**, and everything else that affects identity is. Adding an authentication option means adding it to the key.
+- **`authHeaders` and `authorizer` have no attribute.** Credentials must not reach markup.
+- **An incomplete element is idle, not an error.** Frameworks stamp attributes one at a time.
+- **The authorization response body is not put into `error`.** It may hold application details.
+- **`globalThis.Pusher` is tried before `import("pusher-js")`.** Buildless pages cannot resolve the bare specifier.
+
+## Releasing
+
+Do not run `npm publish`; the maintainer does. While in `0.x`, a breaking change is a minor bump and anything else a patch (the rule `auth0` and most sibling packages state).

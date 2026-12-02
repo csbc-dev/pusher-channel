@@ -1,0 +1,125 @@
+# @csbc-dev/pusher-channel
+
+A headless Web Component that subscribes to one channel of a [Pusher-protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol/) server — such as **Laravel Reverb** — and exposes the result as bindable state through [wc-bindable-protocol](https://github.com/wc-bindable-protocol/wc-bindable-protocol).
+
+```html
+<pusher-channel
+  app-key="your-reverb-app-key"
+  host="ws.example.com"
+  channel="private-orders.1"
+  events="App\Events\OrderShipped">
+</pusher-channel>
+```
+
+This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
+
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. It has not yet been run against a Reverb server.
+
+## Install
+
+```sh
+npm install @csbc-dev/pusher-channel pusher-js
+```
+
+```js
+import "@csbc-dev/pusher-channel/auto"; // registers <pusher-channel>
+```
+
+`pusher-js` is an optional peer dependency. The `Pusher` constructor is looked up in this order:
+
+1. `loadPusher` passed to `bootstrapPusherChannel({ loadPusher })`
+2. `globalThis.Pusher` (a script tag, or `window.Pusher` as Laravel's starter code sets it)
+3. `import("pusher-js")`
+
+## Laravel Reverb
+
+The attributes correspond to Laravel's environment variables:
+
+| Attribute | Laravel variable |
+|---|---|
+| `app-key` | `VITE_REVERB_APP_KEY` |
+| `host` | `VITE_REVERB_HOST` |
+| `port` | `VITE_REVERB_PORT` |
+| `scheme` | `VITE_REVERB_SCHEME` |
+
+Differences from Laravel Echo that matter when migrating:
+
+- **Channel names are wire names.** Echo's `private('orders.1')` is `channel="private-orders.1"`; `join('room.1')` is `channel="presence-room.1"`.
+- **Event names are wire names.** Without `broadcastAs()`, Laravel sends the fully qualified class name (`App\Events\OrderShipped`). With `broadcastAs()`, use that name without Echo's leading dot.
+- **Whispers** are client events: Echo's `whisper('typing', data)` is `send("client-typing", data)`.
+
+Authorization posts to `/broadcasting/auth`. For a same-origin endpoint the token in `<meta name="csrf-token">` is sent as `X-CSRF-TOKEN`; it is never sent to another origin. For token authentication, assign headers from script:
+
+```js
+element.authHeaders = { Authorization: `Bearer ${token}` };
+```
+
+## Inputs
+
+| Property | Attribute | Description |
+|---|---|---|
+| `appKey` | `app-key` | Application key (public by design) |
+| `channel` | `channel` | Full channel name, including `private-` / `presence-` |
+| `host` | `host` | WebSocket host. Required unless `cluster` is set |
+| `port` | `port` | WebSocket port |
+| `scheme` | `scheme` | `https` (default) or `http`. `pusher-js` always uses TLS on an HTTPS page |
+| `path` | `path` | WebSocket path prefix |
+| `cluster` | `cluster` | Cluster of hosted Pusher Channels |
+| `events` | `events` | Whitespace-separated event names to deliver. Empty delivers all |
+| `authEndpoint` | `auth-endpoint` | Defaults to `/broadcasting/auth` |
+| `manual` | `manual` | Do not subscribe until `subscribe()` is called |
+| `authHeaders` | — | Extra headers for the authorization request |
+| `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request |
+
+`authHeaders` and `authorizer` have no attribute so that credentials do not end up in markup.
+
+## Outputs
+
+| Property | Event | Value |
+|---|---|---|
+| `connectionState` | `pusher-channel:connection-state-changed` | `initialized`, `connecting`, `connected`, `unavailable`, `failed`, `disconnected` |
+| `subscribed` | `pusher-channel:subscribed-changed` | `boolean` |
+| `message` | `pusher-channel:message` | `{ event, data }`, or `null` when cleared |
+| `members` | `pusher-channel:members-changed` | `{ id, info }[]` (presence channels) |
+| `me` | `pusher-channel:me-changed` | `{ id, info }` or `null` (presence channels) |
+| `error` | `pusher-channel:error` | `{ code, message, status?, pusherCode? }` or `null` |
+
+Commands: `subscribe()`, `unsubscribe()`, `send(event, data)`.
+
+### Two things to know about messages
+
+- **`message` holds the latest event only.** A framework that batches renders can skip values. To process every event, listen to `pusher-channel:message`.
+- **The protocol does not replay.** Events sent while disconnected are lost. Refetch when `subscribed` becomes `true` again.
+
+## Errors
+
+`subscribe()` and `unsubscribe()` never throw; failures appear in `error`. `send()` throws when misused.
+
+| `code` | Meaning | Retried automatically |
+|---|---|---|
+| `PUSHER_CHANNEL_INVALID_OPTIONS` | Missing or malformed input | No — fix the input |
+| `PUSHER_CHANNEL_CLIENT_UNAVAILABLE` | `pusher-js` could not be loaded | No — call `subscribe()` |
+| `PUSHER_CHANNEL_CONNECTION_ERROR` | Socket or server error, with `pusherCode` if given | By `pusher-js`, unless the state is `disconnected` or `failed` |
+| `PUSHER_CHANNEL_AUTH_FAILED` | Authorization failed, with `status` if a response arrived | No — call `subscribe()` (a reconnect also retries) |
+| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client refused the channel | No — call `subscribe()` |
+
+Connection errors concern the socket, so every element sharing it reports them. A dropped socket reports an error that is cleared when the subscription is restored.
+
+## Connection sharing
+
+Elements with the same endpoint and credentials share one socket, and elements on the same channel share one subscription. Different `authHeaders` or `authorizer` values use separate sockets. An unused socket closes after one second.
+
+## Not supported
+
+- Encrypted channels (`private-encrypted-*`) with the default client. Supplying the `pusher-js/with-encryption` build through `loadPusher` may work but is untested.
+- User authentication (`signin`) and watchlist events
+- Sharing a socket with an existing Laravel Echo instance
+
+## Documents
+
+- [SPEC.md](SPEC.md) — normative contract
+- [docs/adr/0001-case-a-and-pusher-js.md](docs/adr/0001-case-a-and-pusher-js.md) — why it is built this way
+
+## License
+
+MIT
