@@ -98,7 +98,7 @@ describe("PusherChannelCore", () => {
       const b = async () => ({ auth: "" });
       const key = (extra: Partial<PusherSubscriptionOptions>) => connectionKey({ ...options, ...extra });
       expect(key({ authHeaders: { A: "1", B: "2" } })).toBe(key({ authHeaders: { B: "2", A: "1" } }));
-      expect(key({ csrfToken: () => "x" })).toBe(key({}));
+      expect(key({ csrfHeader: () => ["X-CSRF-TOKEN", "x"] })).toBe(key({}));
       expect(key({ authorizer: a })).toBe(key({ authorizer: a }));
       expect(key({ scheme: "https" })).toBe(key({}));
       const distinct = [
@@ -217,12 +217,27 @@ describe("PusherChannelCore", () => {
 
     it("drops an abandoned pending channel before the client resubscribes", async () => {
       const { client, channel } = await open();
-      channel.pending = true;
+      channel.subscriptionPending = true;
       core.unsubscribe();
       expect(client.channel("orders")).toBe(channel);
-      channel.pending = false;
+      channel.subscriptionPending = false;
       client.connection.go("connected");
       expect(client.channel("orders")).toBeUndefined();
+    });
+
+    it("ends a pending subscription that the server rejects, even an abandoned one", async () => {
+      const { client, channel } = await open();
+      const receive = (event: string, name?: string) =>
+        client.connection.emit("message", { event, channel: name });
+      channel.subscriptionPending = true;
+      core.unsubscribe();
+
+      receive("pusher:subscription_error", "unknown");
+      receive("pusher:pong");
+      receive("E", "orders");
+      expect(channel.subscriptionPending).toBe(true);
+      receive("pusher:subscription_error", "orders");
+      expect(channel.subscriptionPending).toBe(false);
     });
 
     it("drops a request superseded while the SDK was loading", async () => {

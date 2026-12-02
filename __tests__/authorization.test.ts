@@ -19,28 +19,45 @@ describe("authorizeChannel", () => {
     return fetchMock.mock.calls[0][1].headers;
   }
 
+  function sentCsrf(): [string, string | null][] {
+    return ["x-csrf-token", "x-xsrf-token"]
+      .filter((name) => sentHeaders().has(name))
+      .map((name) => [name, sentHeaders().get(name)]);
+  }
+
   it("posts to Laravel's endpoint by default", async () => {
     expect(await authorizeChannel(PARAMS, base)).toEqual({ ok: true, result: { auth: "k:sig" } });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/broadcasting/auth");
-    expect(init).toMatchObject({ method: "POST", credentials: "same-origin" });
+    expect(init).toMatchObject({ method: "POST", credentials: "same-origin", redirect: "error" });
     expect(String(init.body)).toBe("socket_id=1.1&channel_name=private-x");
     expect(sentHeaders().get("accept")).toBe("application/json");
-    expect(sentHeaders().has("x-csrf-token")).toBe(false);
+    expect(sentCsrf()).toEqual([]);
   });
 
-  it("asks for the CSRF token of the actual endpoint and lets explicit headers win", async () => {
-    const csrfToken = vi.fn(() => "auto");
+  it("asks for the CSRF header of the actual endpoint", async () => {
+    const csrfHeader = vi.fn(() => ["X-XSRF-TOKEN", "auto"] as const);
     await authorizeChannel(PARAMS, {
-      ...base, authEndpoint: "/auth", csrfToken, authHeaders: { "x-csrf-token": "mine" },
+      ...base, authEndpoint: "/auth", csrfHeader, authHeaders: { accept: "text/plain" },
     });
-    expect(csrfToken).toHaveBeenCalledWith("/auth");
-    expect(sentHeaders().get("x-csrf-token")).toBe("mine");
+    expect(csrfHeader).toHaveBeenCalledWith("/auth");
+    expect(sentCsrf()).toEqual([["x-xsrf-token", "auto"]]);
+    expect(sentHeaders().get("accept")).toBe("text/plain");
   });
 
-  it("omits a CSRF token that is not available", async () => {
-    await authorizeChannel(PARAMS, { ...base, csrfToken: () => null });
-    expect(sentHeaders().has("x-csrf-token")).toBe(false);
+  it.each(["X-Csrf-Token", "x-xsrf-token"])("adds nothing next to an explicit %s", async (name) => {
+    for (const automatic of ["X-CSRF-TOKEN", "X-XSRF-TOKEN"] as const) {
+      fetchMock.mockClear();
+      await authorizeChannel(PARAMS, {
+        ...base, csrfHeader: () => [automatic, "auto"], authHeaders: { [name]: "mine" },
+      });
+      expect(sentCsrf()).toEqual([[name.toLowerCase(), "mine"]]);
+    }
+  });
+
+  it("omits a CSRF header that is not available", async () => {
+    await authorizeChannel(PARAMS, { ...base, csrfHeader: () => null });
+    expect(sentCsrf()).toEqual([]);
   });
 
   it("uses a custom authorizer instead of fetch", async () => {

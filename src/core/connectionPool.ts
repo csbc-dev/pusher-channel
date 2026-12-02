@@ -82,6 +82,14 @@ class SharedConnection {
     // `state_change` fires before `connected`, and `connected` is what makes
     // pusher-js resubscribe its table, so the sweep runs ahead of it.
     this.client.connection.bind("state_change", () => this._sweep());
+    // A rejection sent by the server, unlike one by the authorization endpoint,
+    // leaves the channel pending, and pusher-js does not send another
+    // subscription for a pending channel.
+    this.client.connection.bind("message", ({ event, channel }) => {
+      if (event !== "pusher:subscription_error") return;
+      const rejected = this.client.channel(channel);
+      if (rejected) rejected.subscriptionPending = false;
+    });
   }
 
   acquire(name: string): ChannelLease {

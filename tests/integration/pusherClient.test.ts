@@ -58,16 +58,17 @@ describe("PusherChannelCore with the real pusher-js", () => {
     expect(server.authRequests).toHaveLength(0);
   });
 
-  it("authorizes a private channel with headers and CSRF token", async () => {
+  it("authorizes a private channel with headers and a CSRF header", async () => {
     await subscribed("private-orders.1", {
       authHeaders: { Authorization: "Bearer t" },
-      csrfToken: () => "csrf",
+      csrfHeader: () => ["X-XSRF-TOKEN", "csrf"],
     });
     const [request] = server.authRequests;
     expect(request.body.get("channel_name")).toBe("private-orders.1");
     expect(request.body.get("socket_id")).toMatch(/^1\.\d+$/);
     expect(request.headers.authorization).toBe("Bearer t");
-    expect(request.headers["x-csrf-token"]).toBe("csrf");
+    expect(request.headers["x-xsrf-token"]).toBe("csrf");
+    expect(request.headers).not.toHaveProperty("x-csrf-token");
   });
 
   it("reports the HTTP status of a rejected authorization, without the body", async () => {
@@ -82,6 +83,22 @@ describe("PusherChannelCore with the real pusher-js", () => {
       message: "Channel authorization was rejected (HTTP 403).",
       status: 403,
     });
+  });
+
+  it.each([302, 307])("does not carry its headers along a %i redirect", async (status) => {
+    const elsewhere = new FakePusherServer();
+    await elsewhere.start();
+    elsewhere.onAuth = async () => ({ status: 200, body: "{}" });
+    server.onAuth = async () => ({ status, body: "", location: elsewhere.authEndpoint });
+
+    const core = create();
+    core.subscribe(options("private-orders.1", { csrfHeader: () => ["X-XSRF-TOKEN", "secret"] }));
+    await vi.waitFor(() => expect(core.error).not.toBeNull(), WAIT);
+    await elsewhere.stop();
+
+    expect(elsewhere.authRequests).toEqual([]);
+    expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED");
+    expect(core.error).not.toHaveProperty("status");
   });
 
   it("treats a login page as an authorization failure", async () => {
@@ -249,6 +266,43 @@ describe("PusherChannelCore with the real pusher-js", () => {
     expect(core.error).toBeNull();
     await vi.waitFor(() => expect(core.subscribed).toBe(true), WAIT);
     expect(server.totalConnections).toBe(1);
+  });
+
+  it("retries a subscription that the server itself rejected", async () => {
+    server.subscriptionError = { type: "LimitReached", error: "Connection is over channel quota", status: 4300 };
+    const core = create();
+    core.subscribe(options("orders"));
+    await vi.waitFor(() => expect(core.error).toEqual({
+      code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "Connection is over channel quota",
+    }), WAIT);
+
+    server.subscriptionError = null;
+    core.subscribe(options("orders"));
+    await vi.waitFor(() => expect(core.subscribed).toBe(true), WAIT);
+    expect(server.totalConnections).toBe(1);
+  });
+
+  // The next two record what Case A gives up (ADR 0001).
+  it("applies a withdrawn permission at the next connection, not before", async () => {
+    const core = await subscribed("private-orders.1");
+    server.onAuth = async () => ({ status: 403, body: "" });
+
+    server.broadcast("private-orders.1", "E", 1);
+    await vi.waitFor(() => expect(core.message).toEqual({ event: "E", data: 1 }), WAIT);
+
+    server.dropAll();
+    await vi.waitFor(() => expect(core.error?.status).toBe(403), WAIT);
+    expect(core.subscribed).toBe(false);
+    expect(server.subscribers("private-orders.1")).toBe(0);
+  });
+
+  it("authorizes a later holder of a held channel only under another identity", async () => {
+    await subscribed("private-orders.1", { authHeaders: { "X-User": "1" } });
+    await subscribed("private-orders.1", { authHeaders: { "X-User": "1" } });
+    expect(server.authRequests).toHaveLength(1);
+
+    await subscribed("private-orders.1", { authHeaders: { "X-User": "2" } });
+    expect(server.authRequests).toHaveLength(2);
   });
 
   it("surfaces a refused connection with its protocol code and stops", async () => {

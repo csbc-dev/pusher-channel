@@ -13,7 +13,7 @@ A headless Web Component that subscribes to one channel of a [Pusher-protocol](h
 
 This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
 
-> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. It has not yet been run against a Reverb server.
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run by hand against Laravel Rust 0.1.4 and the Reverb it bundles, with private channels in Edge 158. Not yet run against Laravel (PHP), its Reverb package, or Laravel Cloud.
 
 ## Install
 
@@ -45,14 +45,22 @@ The attributes correspond to Laravel's environment variables:
 Differences from Laravel Echo that matter when migrating:
 
 - **Channel names are wire names.** Echo's `private('orders.1')` is `channel="private-orders.1"`; `join('room.1')` is `channel="presence-room.1"`.
-- **Event names are wire names.** Without `broadcastAs()`, Laravel sends the fully qualified class name (`App\Events\OrderShipped`). With `broadcastAs()`, use that name without Echo's leading dot.
+- **Event names are wire names.** Without `broadcastAs()`, Laravel sends the fully qualified class name (`App\Events\OrderShipped`; Laravel Rust sends `OrderShipped`). With `broadcastAs()`, use that name without Echo's leading dot.
 - **Whispers** are client events: Echo's `whisper('typing', data)` is `send("client-typing", data)`.
 
-Authorization posts to `/broadcasting/auth`. For a same-origin endpoint the token in `<meta name="csrf-token">` is sent as `X-CSRF-TOKEN`; it is never sent to another origin. For token authentication, assign headers from script:
+Authorization posts to `/broadcasting/auth`. For token authentication, assign headers from script:
 
 ```js
 element.authHeaders = { Authorization: `Bearer ${token}` };
 ```
+
+A CSRF token is added for a same-origin endpoint, and never sent to another origin. Laravel Rust checks it on `/broadcasting/auth` unless the browser confirms the origin with `Sec-Fetch-Site`, which it does over HTTPS and on localhost. Laravel (PHP) exempts that route, but not an endpoint you define yourself.
+
+- The `XSRF-TOKEN` cookie is sent as `X-XSRF-TOKEN`. It is read for every request, so a login without a page load, here or in another tab, needs no extra work.
+- Without that cookie, `<meta name="csrf-token">` is sent as `X-CSRF-TOKEN`. Update the tag after such a login.
+- To choose the token yourself, put either header in `authHeaders`. The component then adds none, and a changed value opens another socket. Do this when another application on the same host overwrites the cookie.
+
+A rejected token appears as `error.status === 419`. That response sets no new cookie: request any page of the `web` middleware group, then call `subscribe()`.
 
 ## Inputs
 
@@ -66,7 +74,7 @@ element.authHeaders = { Authorization: `Bearer ${token}` };
 | `path` | `path` | WebSocket path prefix |
 | `cluster` | `cluster` | Cluster of hosted Pusher Channels |
 | `events` | `events` | Whitespace-separated event names to deliver. Empty delivers all |
-| `authEndpoint` | `auth-endpoint` | Defaults to `/broadcasting/auth` |
+| `authEndpoint` | `auth-endpoint` | Defaults to `/broadcasting/auth`. Redirects are not followed |
 | `manual` | `manual` | Do not subscribe until `subscribe()` is called |
 | `authHeaders` | — | Extra headers for the authorization request |
 | `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request |
@@ -101,13 +109,20 @@ Commands: `subscribe()`, `unsubscribe()`, `send(event, data)`.
 | `PUSHER_CHANNEL_CLIENT_UNAVAILABLE` | `pusher-js` could not be loaded | No — call `subscribe()` |
 | `PUSHER_CHANNEL_CONNECTION_ERROR` | Socket or server error, with `pusherCode` if given | By `pusher-js`, unless the state is `disconnected` or `failed` |
 | `PUSHER_CHANNEL_AUTH_FAILED` | Authorization failed, with `status` if a response arrived | No — call `subscribe()` (a reconnect also retries) |
-| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client refused the channel | No — call `subscribe()` |
+| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client or the server refused the channel | No — call `subscribe()` |
 
 Connection errors concern the socket, so every element sharing it reports them. A dropped socket reports an error that is cleared when the subscription is restored.
 
 ## Connection sharing
 
 Elements with the same endpoint and credentials share one socket, and elements on the same channel share one subscription. Different `authHeaders` or `authorizer` values use separate sockets. An unused socket closes after one second.
+
+## When access changes
+
+The server decides once per subscription and socket. The protocol cannot end a single subscription later.
+
+- **Permission withdrawn:** it takes effect at the next connection. If that is too late, broadcast only identifiers and fetch the data through requests your server authorizes.
+- **User changed without a page load:** subscriptions still held keep the authorization of the previous user, and elements that join them are not authorized again. Reload the page, or give the elements a header that differs per user, such as `authHeaders = { "X-User": id }`. The server can ignore it; elements with different headers never share a socket.
 
 ## Not supported
 

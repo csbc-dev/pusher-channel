@@ -4,6 +4,7 @@ import type {
   ChannelAuthorizer,
   ChannelMember,
   ChannelMessage,
+  CsrfHeader,
   IWcBindable,
   PusherChannelError,
   PusherChannelValues,
@@ -13,13 +14,28 @@ import type {
 } from "../types.js";
 
 /**
- * Laravel protects `/broadcasting/auth` with the CSRF middleware and renders
- * the token into a meta tag. It is a same-origin secret, so it is never handed
- * to another origin.
+ * The CSRF header for `endpoint`. The token is a same-origin secret, so it is
+ * never handed to another origin. The cookie comes first: Laravel replaces the
+ * token at login, and the meta tag of a page that stays open then holds the old
+ * one.
  */
-function readCsrfToken(endpoint: string): string | null {
-  if (new URL(endpoint, document.baseURI).origin !== location.origin) return null;
-  return document.querySelector('meta[name="csrf-token"]')?.getAttribute("content") ?? null;
+function readCsrfHeader(endpoint: string): CsrfHeader | null {
+  // `location.origin` is not opaque in a sandboxed frame, where reading
+  // `document.cookie` throws.
+  if (new URL(endpoint, document.baseURI).origin !== self.origin) return null;
+  const cookie = readXsrfCookie();
+  if (cookie) return ["X-XSRF-TOKEN", cookie];
+  const meta = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content");
+  return meta ? ["X-CSRF-TOKEN", meta] : null;
+}
+
+function readXsrfCookie(): string | null {
+  const match = /(?:^|; )XSRF-TOKEN=([^;]*)/.exec(document.cookie);
+  try {
+    return match && decodeURIComponent(match[1]);
+  } catch {
+    return null; // Not percent-encoded, so not written by Laravel.
+  }
 }
 
 /**
@@ -167,7 +183,7 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
       appKey: this.appKey,
       channel: this.channel,
       events: this.events.split(/\s+/).filter(Boolean),
-      csrfToken: readCsrfToken,
+      csrfHeader: readCsrfHeader,
     };
     if (this.host) options.host = this.host;
     if (this.port !== null) options.port = this.port;

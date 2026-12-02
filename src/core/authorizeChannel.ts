@@ -30,10 +30,12 @@ export async function authorizeChannel(
     } else {
       const endpoint = options.authEndpoint ?? DEFAULT_AUTH_ENDPOINT;
       const headers = new Headers({ Accept: "application/json" });
-      const csrf = options.csrfToken?.(endpoint);
-      if (csrf) headers.set("X-CSRF-TOKEN", csrf);
       for (const [name, value] of Object.entries(options.authHeaders ?? {})) {
         headers.set(name, value);
+      }
+      if (!headers.has("X-CSRF-TOKEN") && !headers.has("X-XSRF-TOKEN")) {
+        const csrf = options.csrfHeader?.(endpoint);
+        if (csrf) headers.set(...csrf);
       }
       const response = await fetch(endpoint, {
         method: "POST",
@@ -43,6 +45,8 @@ export async function authorizeChannel(
           channel_name: params.channelName,
         }),
         credentials: "same-origin",
+        // A redirect would carry the headers to an origin that was not checked.
+        redirect: "error",
         signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
       });
       status = response.status;

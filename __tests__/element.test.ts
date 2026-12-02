@@ -228,34 +228,83 @@ describe("<pusher-channel>", () => {
     expect(element.authHeaders).toBeNull();
   });
 
-  describe("CSRF token", () => {
-    async function headersFor(attributes: Record<string, string>): Promise<Headers> {
-      const fetchMock = vi.fn(async (_url: string, _init: any) => new Response("{}"));
+  describe("CSRF header", () => {
+    let fetchMock: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      fetchMock = vi.fn(async () => new Response("{}"));
       vi.stubGlobal("fetch", fetchMock);
-      await mount({ channel: "private-x", ...attributes });
+      vi.stubGlobal("origin", location.origin); // Not implemented by happy-dom.
+      document.head.innerHTML = '<meta name="csrf-token" content="from-meta">';
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      for (const name of ["XSRF-TOKEN", "OTHER-XSRF-TOKEN"]) {
+        document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+      }
+    });
+
+    /** The CSRF headers of one authorization request. */
+    async function authorize(): Promise<{ csrf: string | null; xsrf: string | null }> {
       FakePusher.last.options.channelAuthorization.customHandler(
         { socketId: "1.1", channelName: "private-x" }, () => {},
       );
       await flush();
-      return fetchMock.mock.calls[0][1].headers;
+      const headers: Headers = fetchMock.mock.lastCall![1].headers;
+      return { csrf: headers.get("x-csrf-token"), xsrf: headers.get("x-xsrf-token") };
     }
 
-    beforeEach(() => {
-      document.head.innerHTML = '<meta name="csrf-token" content="tok">';
+    async function mountPrivate(attributes: Record<string, string> = {}): Promise<void> {
+      await mount({ channel: "private-x", ...attributes });
+    }
+
+    it("comes from the cookie, decoded, and never together with the meta tag", async () => {
+      document.cookie = "OTHER-XSRF-TOKEN=other";
+      document.cookie = `XSRF-TOKEN=${encodeURIComponent("a+b/c==")}`;
+      await mountPrivate();
+      expect(await authorize()).toEqual({ csrf: null, xsrf: "a+b/c==" });
     });
 
-    it("is sent to a same-origin endpoint", async () => {
-      expect((await headersFor({})).get("x-csrf-token")).toBe("tok");
+    it("follows a login that replaces the cookie but not the page", async () => {
+      document.cookie = "XSRF-TOKEN=guest";
+      await mountPrivate();
+      expect(await authorize()).toEqual({ csrf: null, xsrf: "guest" });
+      document.cookie = "XSRF-TOKEN=member";
+      expect(await authorize()).toEqual({ csrf: null, xsrf: "member" });
     });
 
-    it("is never sent to another origin", async () => {
-      const headers = await headersFor({ "auth-endpoint": "https://evil.test/auth" });
-      expect(headers.has("x-csrf-token")).toBe(false);
+    it.each([
+      ["there is no cookie", null],
+      ["the cookie is empty", "XSRF-TOKEN="],
+      ["the cookie cannot be decoded", "XSRF-TOKEN=%E0%A4%A"],
+      ["only the end of a cookie name matches", "OTHER-XSRF-TOKEN=other"],
+    ])("falls back to the meta tag when %s", async (_name, cookie) => {
+      if (cookie !== null) document.cookie = cookie;
+      await mountPrivate();
+      expect(await authorize()).toEqual({ csrf: "from-meta", xsrf: null });
     });
 
     it("is optional", async () => {
       document.head.innerHTML = "";
-      expect((await headersFor({})).has("x-csrf-token")).toBe(false);
+      await mountPrivate();
+      expect(await authorize()).toEqual({ csrf: null, xsrf: null });
+    });
+
+    it("is never sent to another origin", async () => {
+      document.cookie = "XSRF-TOKEN=secret";
+      await mountPrivate({ "auth-endpoint": "https://evil.test/auth" });
+      expect(await authorize()).toEqual({ csrf: null, xsrf: null });
+    });
+
+    it("is not looked up in a sandboxed frame, where reading cookies throws", async () => {
+      vi.stubGlobal("origin", "null");
+      const cookie = vi.spyOn(document, "cookie", "get").mockImplementation(() => {
+        throw new DOMException("sandboxed", "SecurityError");
+      });
+      await mountPrivate();
+      expect(await authorize()).toEqual({ csrf: null, xsrf: null });
+      expect(cookie).not.toHaveBeenCalled();
     });
   });
 });

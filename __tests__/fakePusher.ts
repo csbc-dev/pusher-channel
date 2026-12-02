@@ -34,7 +34,7 @@ class Emitter {
 export class FakeChannel extends Emitter implements PusherChannelLike {
   subscribed = false;
   /** Like pusher-js, a pending channel survives unsubscribe(). */
-  pending = false;
+  subscriptionPending = false;
   members?: PusherChannelLike["members"];
   readonly triggered: [string, unknown][] = [];
 
@@ -89,7 +89,7 @@ export class FakePusher implements PusherClientLike {
     return channel;
   }
   unsubscribe(name: string): void {
-    if (!this.channels.get(name)?.pending) this.channels.delete(name);
+    if (!this.channels.get(name)?.subscriptionPending) this.channels.delete(name);
   }
   connect(): void {
     this.connects++;

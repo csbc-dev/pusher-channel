@@ -7,13 +7,38 @@
 
 The goal is to support Laravel Reverb. Reverb speaks the Pusher protocol, so the component targets the protocol rather than the product. Two decisions shape everything else: where the Core runs, and who implements the protocol.
 
+Server behaviour below was read from the sources of Laravel 13.45, Laravel Rust 0.1.4 and Reverb 1.14, and from Pusher's documentation. Where it says *measured*, it was also observed on Laravel Rust 0.1.4 and the Reverb it bundles, in Edge 158. The other servers have not been run.
+
 ## Decision 1: the Core runs in the browser (Case A)
 
-In the Pusher model the browser already holds no secret. The application key is public, and each private subscription is signed by the application server at `/broadcasting/auth`. Authority over *who may subscribe* therefore stays on the server without a server-side Core.
+Case A normally wraps a Core that some browser API ties to the browser. This Core is DOM-free and its integration tests run in Node, so it needs another reason to be there.
 
-Rejected: **a Node Core relaying over `@wc-bindable/remote` (Case B).** It would put a second long-lived server and a second authorization path in front of a Laravel application that already has both, and it protects nothing that is secret.
+**Why the browser: the cookie.** By default Laravel authorizes a private subscription by the session cookie. That cookie is `HttpOnly`, so only the browser can send it. The signature Laravel returns is valid for one socket id, so a socket held anywhere else would need the browser again for every connection. With a bearer token in `authHeaders` this reason is weaker; the default decides.
 
-Consequence: there is no `./server` export. The Core is DOM-free and its integration tests run in Node, so one can be added if a need appears.
+**Why that is safe.** The application key is public. The application secret and the rules for who may subscribe stay in the application server, so neither the Core nor the Shell holds authority.
+
+### Rejected: a Node Core relaying over `@wc-bindable/remote` (Case B)
+
+The relay does not have the cookie. It would have to capture and replay each user's session, send the browser to fetch a signature for every connection, or hold the application secret and repeat the channel rules. It would also put a second stateful server in front of Reverb, and it would protect nothing that is secret.
+
+### Rejected: a server Core with an executing Shell (Case C)
+
+"Sign on the server, connect from the browser" resembles `s3-uploader`. The difference is who decides. There the Core issues the signatures. Here the application server already does, over one HTTP request per subscription. A Core in between would have nothing to decide unless it took over the application secret and the channel rules, which would make it a second authority behind a second long-lived connection. The platform does not force the split either: `pusher-js` also runs in Node, and the one step tied to the browser, the request with the cookie, needs no server Core.
+
+### What Case A gives up: revocation
+
+The server decides once per subscription and socket. A signature has no expiry, and the protocol has no message with which a server ends a single subscription. A permission withdrawn later takes effect at the next connection. Measured: after a logout in another tab, a private subscription kept receiving events.
+
+- Reverb's `terminate_connections` closes a user's sockets, but finds them only through presence channels. `pusher-js` then reconnects and every channel is authorized again, so for presence members it amounts to "check again now".
+- The equivalent of hosted Pusher Channels requires user authentication (`signin`), which is out of scope.
+- A Core on the server (Case B) could end one subscription at once. An application in which access must end within seconds should reconsider this decision.
+
+A change of user meets the same limit. Script cannot see the session cookie, so it is not part of the connection identity. After a login or logout without a page load, a subscription that is still held remains authorized for the previous user, and an element that joins it is not authorized again. SPEC 7.6 and 7.7 state what follows for applications.
+
+### Consequences
+
+- There is no `./server` export. One can be added if a need appears.
+- The authorization request is subject to CSRF protection. Laravel Rust protects `/broadcasting/auth`; Laravel (PHP) exempts that route, but not one an application defines itself. Laravel replaces the token at login, so the Shell reads the `XSRF-TOKEN` cookie for every request and falls back to the meta tag, which is fixed when the page loads. It never sends both headers: Laravel reads `X-CSRF-TOKEN` first, so a stale meta tag would defeat a fresh cookie. Measured over plain HTTP after a login without a page load: meta tag 419, cookie 200, both 419. The price is the opposite case: if another application on the same host overwrites the cookie, the cookie fails where a fresh meta tag would not (measured: 419 and 200).
 
 ## Decision 2: use pusher-js, loaded on demand
 
@@ -29,6 +54,7 @@ Behaviour of `pusher-js` 8.6 this package compensates for:
 | A custom authorization handler loses the HTTP status | Typed failure kept per channel |
 | An authorization answer is used even after its socket is gone | Socket id compared before use |
 | A lost connection clears `channel.subscribed` without an event | Derived from `state_change` |
+| A rejection sent by the server leaves the channel pending, and a pending channel is not subscribed again | `subscriptionPending` reset on that message |
 | Clients cannot be destroyed | Pool entries are kept and reconnected |
 
 ## Decision 3: no runtime dependencies
@@ -39,3 +65,4 @@ Case A needs only the static declaration of wc-bindable, not its code. `@wc-bind
 
 - Sharing a socket with an existing Laravel Echo instance. Both sides would unsubscribe each other's channels.
 - Cross-origin authorization with cookies (Sanctum SPA on another subdomain). `authorizer` covers it today.
+- An input that names the connection identity, so that a change of user separates sockets without the `authHeaders` entry of SPEC 7.7.

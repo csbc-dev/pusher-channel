@@ -27,7 +27,9 @@ export class FakePusherServer {
   readonly frames: string[] = [];
   totalConnections = 0;
   /** Override the authorization response; `null` signs normally. */
-  onAuth: ((channel: string) => Promise<{ status: number; body: string } | null>) | null = null;
+  onAuth: ((channel: string) => Promise<{ status: number; body: string; location?: string } | null>) | null = null;
+  /** When set, subscriptions are rejected with this, as Reverb 1.14 does over its channel quota. */
+  subscriptionError: { type: string; error: string; status: number } | null = null;
 
   private _http!: Server;
   private _wss!: WebSocketServer;
@@ -46,6 +48,7 @@ export class FakePusherServer {
         const channel = body.get("channel_name")!;
         const override = await this.onAuth?.(channel);
         if (override) {
+          if (override.location) res.setHeader("location", override.location);
           res.writeHead(override.status).end(override.body);
           return;
         }
@@ -128,6 +131,10 @@ export class FakePusherServer {
       const guarded = /^(private|presence)-/.test(channel);
       if (guarded && auth !== `${APP_KEY}:${this._sign(from.socketId, channel, channel_data)}`) {
         this._send(from, "pusher:error", { code: 4009, message: "Connection is unauthorized" });
+        return;
+      }
+      if (this.subscriptionError) {
+        this._send(from, "pusher:subscription_error", this.subscriptionError, channel);
         return;
       }
       const member = channel_data ? JSON.parse(channel_data) : null;

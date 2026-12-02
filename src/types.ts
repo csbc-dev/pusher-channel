@@ -112,6 +112,12 @@ export type ChannelAuthorizer = (
   params: ChannelAuthorizationParams,
 ) => Promise<ChannelAuthorizationResult>;
 
+/**
+ * A single pair, because two CSRF headers must not be sent together: Laravel
+ * reads `X-CSRF-TOKEN` before `X-XSRF-TOKEN`, so a stale one would win.
+ */
+export type CsrfHeader = readonly [name: "X-CSRF-TOKEN" | "X-XSRF-TOKEN", value: string];
+
 export interface PusherConnectionOptions {
   appKey: string;
   /** WebSocket host. Required unless `cluster` (hosted Pusher) is given. */
@@ -127,11 +133,12 @@ export interface PusherConnectionOptions {
   authHeaders?: Readonly<Record<string, string>>;
   authorizer?: ChannelAuthorizer;
   /**
-   * Returns the CSRF token that may be sent to `endpoint`, or `null`. Read on
-   * every authorization request so a rotated token is picked up. Not part of
-   * the connection identity.
+   * Returns the CSRF header that may be sent to `endpoint`, or `null`. Called
+   * for every authorization request so a rotated token is picked up, unless
+   * `authHeaders` already has a CSRF header. Not part of the connection
+   * identity.
    */
-  csrfToken?: (endpoint: string) => string | null;
+  csrfHeader?: (endpoint: string) => CsrfHeader | null;
 }
 
 export interface PusherSubscriptionOptions extends PusherConnectionOptions {
@@ -162,6 +169,7 @@ export interface PusherMembersLike {
 
 export interface PusherChannelLike {
   subscribed: boolean;
+  subscriptionPending: boolean;
   members?: PusherMembersLike;
   bind(event: string, callback: (data: any) => void): unknown;
   unbind(event: string, callback: (data: any) => void): unknown;

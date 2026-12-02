@@ -48,7 +48,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 ## 5. Connection sharing
 
-5.1 The connection identity consists of the application key, host, port, scheme, path, cluster, authorization endpoint, authorization headers and authorizer. Requests with different identities MUST NOT share a socket.
+5.1 The connection identity consists of the application key, host, port, scheme, path, cluster, authorization endpoint, authorization headers and authorizer. Requests with different identities MUST NOT share a socket. The session cookie is not visible to script and therefore not part of the identity (§7.7).
 
 5.2 Requests with the same identity MUST share one socket; requests for the same channel on it MUST share one subscription.
 
@@ -62,7 +62,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 6.2 `send()` MUST throw when the event name does not start with `client-`, when the channel is not subscribed, or when it is neither private nor presence.
 
-6.3 A request has failed when the client could not be loaded, the subscription was rejected, or the connection reached `disconnected` or `failed` while the subscription was held. An equal `subscribe()` MUST then retry it.
+6.3 A request has failed when the client could not be loaded, the subscription was rejected (by `pusher-js`, the authorization endpoint, or a `pusher:subscription_error` from the server), or the connection reached `disconnected` or `failed` while the subscription was held. An equal `subscribe()` MUST then retry it.
 
 6.4 `error` MUST become `null` when the subscription succeeds.
 
@@ -70,10 +70,14 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 7.1 The application secret never reaches the browser. Subscription signatures come from the application server.
 
-7.2 The CSRF token MUST be sent only to an endpoint of the document's own origin, and MUST be read again for every request.
+7.2 A CSRF token MUST be sent only to an endpoint of the document's own origin, and MUST be read again for every request. The element uses the `XSRF-TOKEN` cookie, percent-decoded, as `X-XSRF-TOKEN`, or without it `<meta name="csrf-token">` as `X-CSRF-TOKEN`. At most one of the two headers MUST be added, and none when `authHeaders` contains either.
 
-7.3 The authorization request MUST use `credentials: "same-origin"`.
+7.3 The authorization request MUST use `credentials: "same-origin"` and MUST NOT follow a redirect, which would carry its headers to an origin that was not checked (§7.2).
 
 7.4 The body of an authorization response MUST NOT be copied into `error`.
 
 7.5 A signature MUST be discarded when its socket id is no longer the current one.
+
+7.6 A private or presence subscription is authorized once per socket, and MUST be authorized again on every new socket. Until then, a permission withdrawn on the server does not affect it.
+
+7.7 Joining a held channel does not authorize again (§5.2). When the user changes without a page load, the application MUST change the connection identity of its subscriptions, for example with an `authHeaders` entry that differs per user.
