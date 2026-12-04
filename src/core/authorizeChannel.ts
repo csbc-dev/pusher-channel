@@ -31,11 +31,11 @@ export async function authorizeChannel(
       const endpoint = options.authEndpoint ?? DEFAULT_AUTH_ENDPOINT;
       const headers = new Headers({ Accept: "application/json" });
       for (const [name, value] of Object.entries(options.authHeaders ?? {})) {
-        headers.set(name, value);
+        setHeader(headers, name, value);
       }
       if (!headers.has("X-CSRF-TOKEN") && !headers.has("X-XSRF-TOKEN")) {
         const csrf = options.csrfHeader?.(endpoint);
-        if (csrf) headers.set(...csrf);
+        if (csrf) setHeader(headers, ...csrf);
       }
       const response = await fetch(endpoint, {
         method: "POST",
@@ -53,7 +53,13 @@ export async function authorizeChannel(
       if (!response.ok) {
         return failed(`Channel authorization was rejected (HTTP ${status}).`, status);
       }
-      result = await response.json();
+      const body = await response.text();
+      try {
+        result = JSON.parse(body);
+      } catch {
+        // V8 quotes the input in the message (SPEC 7.4).
+        return failed("Channel authorization response is not JSON.", status);
+      }
     }
     if (typeof result?.auth !== "string") {
       return failed("Channel authorization response has no `auth` string.", status);
@@ -61,6 +67,15 @@ export async function authorizeChannel(
     return { ok: true, result };
   } catch (cause) {
     return failed(`Channel authorization failed: ${messageOf(cause)}`, status);
+  }
+}
+
+/** Node's fetch quotes a rejected value in the message, and it may be a credential (SPEC 3.3). */
+function setHeader(headers: Headers, name: string, value: string): void {
+  try {
+    headers.set(name, value);
+  } catch {
+    throw new Error("An authorization header is not valid.");
   }
 }
 

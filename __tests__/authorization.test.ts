@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authorizeChannel } from "../src/core/authorizeChannel.js";
 import { PusherChannelCore } from "../src/core/PusherChannelCore.js";
+import type { PusherConnectionOptions } from "../src/types.js";
 import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
 
 const PARAMS = { socketId: "1.1", channelName: "private-x" };
@@ -13,7 +14,10 @@ describe("authorizeChannel", () => {
     fetchMock = vi.fn(async () => new Response(JSON.stringify({ auth: "k:sig" })));
     vi.stubGlobal("fetch", fetchMock);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   function sentHeaders(): Headers {
     return fetchMock.mock.calls[0][1].headers;
@@ -80,6 +84,40 @@ describe("authorizeChannel", () => {
       ok: false,
       error: { code: "PUSHER_CHANNEL_AUTH_FAILED", message: expect.any(String), ...extra },
     });
+  });
+
+  // The JSON parser of V8 quotes the input in its message.
+  it.each([
+    ["is not JSON", "<html>secret"],
+    ["is cut short", '{"auth":"k:secret'],
+  ])("does not quote a body that %s", async (_name, body) => {
+    fetchMock.mockImplementation(async () => new Response(body));
+    expect(await authorizeChannel(PARAMS, base)).toEqual({
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED", message: "Channel authorization response is not JSON.", status: 200,
+      },
+    });
+  });
+
+  // Node's fetch quotes the value it rejects.
+  it.each<[string, Partial<PusherConnectionOptions>]>([
+    ["authHeaders", { authHeaders: { Authorization: "secret" } }],
+    ["the CSRF header", { csrfHeader: () => ["X-XSRF-TOKEN", "secret"] }],
+  ])("does not quote a value from %s that is rejected", async (_name, extra) => {
+    const set = Headers.prototype.set;
+    vi.spyOn(Headers.prototype, "set").mockImplementation(function (this: Headers, name, value) {
+      if (value === "secret") throw new TypeError(`Headers.set: "${value}" is an invalid header value.`);
+      set.call(this, name, value);
+    });
+    expect(await authorizeChannel(PARAMS, { ...base, ...extra })).toEqual({
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization failed: An authorization header is not valid.",
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

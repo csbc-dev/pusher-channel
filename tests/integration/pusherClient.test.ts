@@ -101,12 +101,21 @@ describe("PusherChannelCore with the real pusher-js", () => {
     expect(core.error).not.toHaveProperty("status");
   });
 
-  it("treats a login page as an authorization failure", async () => {
+  it("treats a login page as an authorization failure, without quoting it", async () => {
     server.onAuth = async () => ({ status: 200, body: "<html>" });
     const core = create();
     core.subscribe(options("private-orders.1"));
     await vi.waitFor(() => expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED"), WAIT);
     expect(core.error?.status).toBe(200);
+    expect(core.error?.message).not.toContain("<html>");
+  });
+
+  it("does not quote a header value that fetch rejects", async () => {
+    const core = create();
+    core.subscribe(options("private-orders.1", { authHeaders: { Authorization: "Bearer s3cr3t\nx" } }));
+    await vi.waitFor(() => expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED"), WAIT);
+    expect(JSON.stringify(core.error)).not.toContain("s3cr3t");
+    expect(server.authRequests).toEqual([]);
   });
 
   it("exposes presence members and tracks joins and leaves", async () => {
