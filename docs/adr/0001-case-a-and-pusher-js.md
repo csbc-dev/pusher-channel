@@ -70,3 +70,4 @@ Case A needs only the static declaration of wc-bindable, not its code. `@wc-bind
 
 - Sharing a socket with an existing Laravel Echo instance. Both sides would unsubscribe each other's channels.
 - Cross-origin authorization with cookies (Sanctum SPA on another subdomain). `authorizer` covers it today.
+- The sender of a client event, which the protocol adds on presence channels. `pusher-js` 8 passes it only to listeners bound to one event name, not to the global listener the Core uses. Adding it to `message` later would not break anything.

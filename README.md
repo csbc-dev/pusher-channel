@@ -13,7 +13,7 @@ A headless Web Component that subscribes to one channel of a [Pusher-protocol](h
 
 This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
 
-> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run by hand against Laravel Rust 0.1.4 and the Reverb it bundles, with private channels in Edge 158. Not yet run against Laravel (PHP), its Reverb package, or Laravel Cloud.
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run by hand against Laravel Rust 0.1.4 and the Reverb it bundles, without TLS, in Edge 158: private and presence channels, and client events. Not yet run against Laravel (PHP), its Reverb package, Laravel Cloud, or Reverb over TLS.
 
 ## Install
 
@@ -136,6 +136,7 @@ The server decides once per subscription and socket. The protocol cannot end a s
 
 - Encrypted channels (`private-encrypted-*`) with the default client. Supplying the `pusher-js/with-encryption` build through `loadPusher` may work but is untested.
 - User authentication (`signin`) and watchlist events
+- The sender of a client event. On presence channels the protocol adds the sender's user id, but `pusher-js` 8 passes it only to listeners bound to one event name. A name inside `data` is whatever the sender wrote.
 - Sharing a socket with an existing Laravel Echo instance
 
 ## Documents
