@@ -13,7 +13,7 @@ A headless Web Component that subscribes to one channel of a [Pusher-protocol](h
 
 This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
 
-> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel Rust 0.1.4 and the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, and a change of user without a page load. Not yet run against Laravel (PHP), its Reverb package, or Laravel Cloud.
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel 13.45 with Reverb 1.14, and against Laravel Rust 0.1.4 with the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, and a change of user without a page load. Not yet run on Laravel Cloud.
 
 ## Install
 

@@ -7,7 +7,7 @@
 
 The goal is to support Laravel Reverb. Reverb speaks the Pusher protocol, so the component targets the protocol rather than the product. Two decisions shape everything else: where the Core runs, and who implements the protocol.
 
-Server behaviour below was read from the sources of Laravel 13.45, Laravel Rust 0.1.4 and Reverb 1.14, and from Pusher's documentation. Where it says *measured*, it was also observed on Laravel Rust 0.1.4 and the Reverb it bundles, in Edge 158. The other servers have not been run.
+Server behaviour below was read from the sources of Laravel 13.45, Laravel Rust 0.1.4 and Reverb 1.14, and from Pusher's documentation. Where it says *measured*, it was also observed on Laravel Rust 0.1.4 and the Reverb it bundles, in Edge 158. Laravel 13.45 with Reverb 1.14 was run later, without repeating these measurements.
 
 ## Decision 1: the Core runs in the browser (Case A)
 
