@@ -1,0 +1,80 @@
+{
+  "name": "@csbc-dev/pusher-channel",
+  "version": "0.1.0",
+  "description": "Declarative Pusher-protocol channel component for Web Components. Works with Laravel Reverb and other Pusher-compatible servers, via wc-bindable-protocol.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": [
+    "./src/auto/auto.js",
+    "./src/auto/auto.min.js"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./auto": {
+      "types": "./src/auto/auto.d.ts",
+      "default": "./src/auto/auto.min.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src/auto",
+    "README.md",
+    "SPEC.md",
+    "docs"
+  ],
+  "scripts": {
+    "prepack": "npm run build",
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "npm run test:unit",
+    "test:unit": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:integration": "vitest run -c vitest.integration.config.ts"
+  },
+  "keywords": [
+    "web-components",
+    "pusher",
+    "pusher-protocol",
+    "laravel",
+    "reverb",
+    "websocket",
+    "custom-elements",
+    "wc-bindable",
+    "declarative",
+    "framework-agnostic"
+  ],
+  "peerDependencies": {
+    "pusher-js": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "pusher-js": {
+      "optional": true
+    }
+  },
+  "author": "mogera551",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/csbc-dev/pusher-channel.git"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "@vitest/coverage-v8": "^4.1.12",
+    "@wc-bindable/core": "^0.14.0",
+    "happy-dom": "^21.0.4",
+    "pusher-js": "^8.6.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "ws": "^8.23.1"
+  }
+}
