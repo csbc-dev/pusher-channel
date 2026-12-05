@@ -1,6 +1,6 @@
 {
   "name": "@csbc-dev/pusher-channel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Declarative Pusher-protocol channel component for Web Components. Works with Laravel Reverb and other Pusher-compatible servers, via wc-bindable-protocol.",
   "type": "module",
   "engines": {
