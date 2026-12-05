@@ -9,7 +9,8 @@ import type { PusherConstructor } from "../types.js";
  * cannot resolve the bare specifier.
  */
 export async function loadPusher(): Promise<PusherConstructor> {
-  if (config.loadPusher) return config.loadPusher();
+  // A loader may hand back the module, as `import()` does.
+  if (config.loadPusher) return pickConstructor(await config.loadPusher());
 
   const fromGlobal = (globalThis as { Pusher?: unknown }).Pusher;
   if (typeof fromGlobal === "function") return fromGlobal as PusherConstructor;

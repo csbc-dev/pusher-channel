@@ -20,8 +20,22 @@ export function getConfig(): IConfig {
   });
 }
 
+/** A checked partial config. An omitted field is `undefined`. */
+export interface ConfigUpdate {
+  readonly tagName?: string;
+  readonly loadPusher?: PusherLoader;
+}
+
 /** Partial update: omitted (or `undefined`) fields keep their current value. */
 export function setConfig(partial: IWritableConfig): void {
+  applyConfig(checkConfig(partial));
+}
+
+/**
+ * Check a partial config without writing anything. Each field is read once,
+ * so the values checked are the values written.
+ */
+export function checkConfig(partial: IWritableConfig): ConfigUpdate {
   const tagName: unknown = partial.tagNames?.pusherChannel;
   if (tagName !== undefined) {
     // Reject here rather than inside customElements.define(), which would
@@ -37,7 +51,11 @@ export function setConfig(partial: IWritableConfig): void {
   if (loadPusher !== undefined && typeof loadPusher !== "function") {
     raiseError("setConfig(): `loadPusher` must be a function.");
   }
-  // Validate everything before writing anything.
-  if (tagName !== undefined) _config.tagNames.pusherChannel = tagName as string;
-  if (loadPusher !== undefined) _config.loadPusher = loadPusher as PusherLoader;
+  return { tagName: tagName as string | undefined, loadPusher: loadPusher as PusherLoader | undefined };
+}
+
+/** Write a checked update. */
+export function applyConfig({ tagName, loadPusher }: ConfigUpdate): void {
+  if (tagName !== undefined) _config.tagNames.pusherChannel = tagName;
+  if (loadPusher !== undefined) _config.loadPusher = loadPusher;
 }

@@ -56,9 +56,12 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   private _authorizer: ChannelAuthorizer | null = null;
   /** Explicit subscribe()/unsubscribe(); `null` defers to `manual`. */
   private _requested: boolean | null = null;
+  /** Removed, and no command since: the next reconciliation ends `_requested`. */
+  private _removed = false;
   private _scheduled = false;
 
   connectedCallback(): void {
+    this._removed = false; // A move is not a removal.
     // Values assigned before the definition loaded shadow the accessors.
     for (const { name } of SHELL_INPUTS) {
       if (Object.prototype.hasOwnProperty.call(this, name)) {
@@ -71,6 +74,7 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   }
 
   disconnectedCallback(): void {
+    this._removed = true;
     this._schedule();
   }
 
@@ -143,13 +147,11 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   // --- commands -------------------------------------------------------------
 
   subscribe(): void {
-    this._requested = true;
-    this._schedule();
+    this._request(true);
   }
 
   unsubscribe(): void {
-    this._requested = false;
-    this._schedule();
+    this._request(false);
   }
 
   send(event: string, data: unknown): boolean {
@@ -157,6 +159,13 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   }
 
   // --- reconciliation -------------------------------------------------------
+
+  private _request(value: boolean): void {
+    this._requested = value;
+    // A command given after a removal outlives it (SPEC 4.8).
+    this._removed = false;
+    this._schedule();
+  }
 
   /**
    * Coalesce into one microtask: frameworks stamp attributes one by one, and
@@ -173,7 +182,9 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
 
   private _reconcile(): void {
     if (!this.isConnected) {
-      this._requested = null;
+      // A removal ends a command; an element not inserted yet keeps it (SPEC 4.8).
+      if (this._removed) this._requested = null;
+      this._removed = false;
       this._core.unsubscribe();
       return;
     }

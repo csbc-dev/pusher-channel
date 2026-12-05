@@ -45,9 +45,11 @@ export interface IConfig {
 }
 
 export interface IWritableConfig {
+  /** The tag of the element. It cannot change once the element is registered. */
   tagNames?: Partial<ITagNames>;
   /**
-   * Supplies the `Pusher` constructor. Overrides the default lookup
+   * Supplies the `Pusher` constructor, or a module that exports it, such as
+   * `() => import("pusher-js")`. Overrides the default lookup
    * (`globalThis.Pusher`, then `import("pusher-js")`).
    */
   loadPusher?: PusherLoader;
@@ -92,7 +94,7 @@ export interface PusherChannelError {
   message: string;
   /** HTTP status of the authorization endpoint, when it responded. */
   status?: number;
-  /** Pusher protocol error code (4000-4299), when the server sent one. */
+  /** Pusher protocol error code (4000-4399) or WebSocket close code (such as 1006), when there is one. */
   pusherCode?: number;
 }
 
@@ -147,7 +149,10 @@ export interface PusherConnectionOptions {
 }
 
 export interface PusherSubscriptionOptions extends PusherConnectionOptions {
-  /** Full wire name, including the `private-` / `presence-` prefix. */
+  /**
+   * Full wire name, including the `private-` / `presence-` prefix. Encrypted
+   * channels (`private-encrypted-`) are not supported.
+   */
   channel: string;
   /** Exact event names to deliver. Empty or omitted delivers every event. */
   events?: readonly string[];
@@ -168,7 +173,8 @@ export interface PusherChannelValues {
 // ---------------------------------------------------------------------------
 
 export interface PusherMembersLike {
-  me: ChannelMember | null;
+  /** `id` keeps the type that `user_id` had in the authorization response. */
+  me: { id: string | number; info: unknown } | null;
   each(callback: (member: ChannelMember) => void): void;
 }
 
@@ -181,6 +187,7 @@ export interface PusherChannelLike {
   bind_global(callback: (event: string, data: unknown) => void): unknown;
   unbind_global(callback: (event: string, data: unknown) => void): unknown;
   trigger(event: string, data: unknown): boolean;
+  emit(event: string, data?: unknown): unknown;
 }
 
 export interface PusherConnectionLike {
@@ -201,4 +208,9 @@ export interface PusherClientLike {
 
 export type PusherConstructor = new (appKey: string, options: any) => PusherClientLike;
 
-export type PusherLoader = () => Promise<PusherConstructor>;
+/** Resolves to the constructor, or to a module in one of the shapes bundlers give it. */
+export type PusherLoader = () => Promise<
+  | PusherConstructor
+  | { readonly default: PusherConstructor | { readonly default: PusherConstructor } }
+  | { readonly Pusher: PusherConstructor }
+>;

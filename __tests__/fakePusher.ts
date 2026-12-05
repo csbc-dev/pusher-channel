@@ -1,32 +1,46 @@
 import type { PusherChannelLike, PusherClientLike } from "../src/types.js";
 
 type Listener = (data: any) => void;
+type GlobalListener = (event: string, data: unknown) => void;
 
+/**
+ * Keeps callbacks as pusher-js 8 does. Binding appends to an array, unbinding
+ * replaces the array with a filtered copy, and emit() walks the arrays by
+ * index. So a global callback that unbinds itself makes the next one miss the
+ * event, and a callback bound to the event name still runs when it is unbound
+ * during the emit. One bound to the name during the emit runs too, unless an
+ * unbind replaced the array first. A callback bound twice runs twice, and one
+ * unbind removes both.
+ */
 class Emitter {
-  private readonly _listeners = new Map<string, Set<Listener>>();
-  readonly globals = new Set<(event: string, data: unknown) => void>();
+  private readonly _listeners = new Map<string, Listener[]>();
+  private _globals: GlobalListener[] = [];
 
   bind(event: string, callback: Listener): void {
-    if (!this._listeners.has(event)) this._listeners.set(event, new Set());
-    this._listeners.get(event)!.add(callback);
+    const listeners = this._listeners.get(event);
+    if (listeners) listeners.push(callback);
+    else this._listeners.set(event, [callback]);
   }
   unbind(event: string, callback: Listener): void {
-    this._listeners.get(event)?.delete(callback);
+    const rest = (this._listeners.get(event) ?? []).filter((listener) => listener !== callback);
+    if (rest.length > 0) this._listeners.set(event, rest);
+    else this._listeners.delete(event);
   }
-  bind_global(callback: (event: string, data: unknown) => void): void {
-    this.globals.add(callback);
+  bind_global(callback: GlobalListener): void {
+    this._globals.push(callback);
   }
-  unbind_global(callback: (event: string, data: unknown) => void): void {
-    this.globals.delete(callback);
+  unbind_global(callback: GlobalListener): void {
+    this._globals = this._globals.filter((global) => global !== callback);
   }
   emit(event: string, data?: unknown): void {
-    for (const callback of [...this.globals]) callback(event, data);
-    for (const callback of [...(this._listeners.get(event) ?? [])]) callback(data);
+    for (let i = 0; i < this._globals.length; i++) this._globals[i](event, data);
+    const listeners = this._listeners.get(event) ?? [];
+    for (let i = 0; i < listeners.length; i++) listeners[i](data);
   }
   /** Listener count, to assert that nothing leaks. */
   get size(): number {
-    let size = this.globals.size;
-    for (const set of this._listeners.values()) size += set.size;
+    let size = this._globals.length;
+    for (const listeners of this._listeners.values()) size += listeners.length;
     return size;
   }
 }
@@ -47,6 +61,7 @@ export class FakeChannel extends Emitter implements PusherChannelLike {
   }
   succeed(members?: PusherChannelLike["members"]): void {
     this.members = members;
+    this.subscriptionPending = false;
     this.subscribed = true;
     this.emit("pusher:subscription_succeeded", members);
   }

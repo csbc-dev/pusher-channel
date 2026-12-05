@@ -58,9 +58,29 @@ Behaviour of `pusher-js` 8.6 this package compensates for:
 | `unsubscribe()` while authorization is pending only cancels; a later reconnect subscribes again | `SharedConnection._sweep()` |
 | A custom authorization handler loses the HTTP status | Typed failure kept per channel |
 | An authorization answer is used even after its socket is gone | Socket id compared before use |
+| An authorization answer is used even when the channel is no longer pending: the subscription is sent for a channel that is subscribed or dropped, and a failure is reported on a subscribed channel | Discarded unless the channel is pending (SPEC 6.6) |
 | A lost connection clears `channel.subscribed` without an event | Derived from `state_change` |
 | A rejection sent by the server leaves the channel pending, and a pending channel is not subscribed again | `subscriptionPending` reset on that message |
 | Clients cannot be destroyed | Pool entries are kept and reconnected |
+| A global callback that unbinds itself during an event makes the next one miss that event | One global callback per channel, in the pool, which serves a copy of the holder list |
+| A callback bound to an event name still runs in that event after it is unbound | Each handler checks that its request is still the current one |
+| A close of an established connection with code 1002-1004 or 4000 and above emits `error` twice | `error` compared by value |
+| A `channel_data` that is not JSON, or is JSON `null`, leaves a presence channel pending without an error. Without one, the subscription fails with no message | On a presence channel, a `channel_data` that is missing or not a JSON object is refused before it is passed on |
+| A rejection sent as a `pusher:error`, which names no channel (Reverb's 4009 for a signature), leaves the channel pending and reaches every holder on the socket as a connection error | The oldest signed subscription without an answer is taken as rejected (SPEC 6.6) |
+| A success for a channel that is no longer in the client's table is ignored, and the server keeps the subscription | A channel taken as rejected stays in the table after its last holder leaves, until its answer or the next socket |
+
+The 4009 rule relies on the order of the answers. Both Reverb implementations answer the subscriptions of a socket in order, with one exception: with horizontal scaling, Reverb (PHP) sends a presence success only after it has gathered the members from the other servers, which can take up to its 10-second timeout. A later rejection is then taken for the presence channel. The presence element shows it until the success arrives, and then the rejection passes on. A retry that is still being authorized at that point is not sent, since the channel is subscribed by then. If the presence channel was sent again meanwhile, by a retry or a new holder, its first success cannot be told from the answer to the new subscription, so the rejection passes on with the second. Until then, the element whose signature was refused shows no error.
+
+Without horizontal scaling, the rule was run on both servers in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: a refused signature reached only its own subscription, with another signed subscription in flight sent before or after it. Horizontal scaling was only simulated, in the integration tests.
+
+What the rule cannot tell apart:
+
+- Reverb also answers a subscription with a `pusher:error` that names no channel when the request is malformed (4200, such as a private `channel_data` that is not a JSON object; Reverb (PHP) also accepts an array) and over a rate limit (4301). It sends the same codes for client events, so the rule does not take them as answers. Such a subscription still counts as waiting: the next 4009 on that socket is taken for it, and the subscription that 4009 was meant for stays pending without an error until the socket changes.
+- Reverb also uses 4009 for a client event to a channel the socket does not hold. The Core sends client events only on channels it has subscribed, so that does not arise from it. A rejection that passes on when no subscription waits is dropped.
+- `pusher-js` reports a socket that closes with code 4009 in the same form as a `pusher:error` 4009, so the rule takes the close for the oldest subscription without an answer (SPEC 6.6). Neither Reverb closes a socket with that code. If a server did, that subscription would report `PUSHER_CHANNEL_SUBSCRIBE_FAILED`, and the connection error of the close would replace it in the same task.
+- Hosted Pusher Channels was not checked.
+
+Encrypted channels are out of scope and are refused before they reach `pusher-js` (SPEC 4.11), whichever build is loaded. A build that supports them can take a signature and still send nothing: it reports a missing `shared_secret` as an error, and throws on one that is not base64. The 4009 rule would then take a later refusal for a subscription that was never sent. Such a build also authorizes a subscribed channel again to fetch a new key, which SPEC 6.6 discards. Rejected: **checking `shared_secret` before it is passed on, and letting key fetches through.** It would also have to check the length of the key, since `tweetnacl` throws on every event for a key of the wrong length, and no server was run with encrypted channels. This gives up encrypted channels through the element, also where `pusher-js/with-encryption` is loaded. An application can subscribe to them with `pusher-js` directly.
 
 ## Decision 3: no runtime dependencies
 

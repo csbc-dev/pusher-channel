@@ -5,6 +5,7 @@ import type { PusherConnectionOptions } from "../src/types.js";
 import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
 
 const PARAMS = { socketId: "1.1", channelName: "private-x" };
+const PRESENCE = { socketId: "1.1", channelName: "presence-x" };
 
 describe("authorizeChannel", () => {
   const base = { appKey: "k", host: "h" };
@@ -38,6 +39,50 @@ describe("authorizeChannel", () => {
     expect(sentHeaders().get("accept")).toBe("application/json");
     expect(sentCsrf()).toEqual([]);
   });
+
+  // The connection key already treats it as omitted, so the two share a socket.
+  it("treats an empty endpoint as omitted", async () => {
+    await authorizeChannel(PARAMS, { ...base, authEndpoint: "" });
+    expect(fetchMock.mock.calls[0][0]).toBe("/broadcasting/auth");
+  });
+
+  // fetch rejects every URL with credentials, and quotes the URL it rejects.
+  // Without `//`, `http:` starts a path on an HTTP page but a host on any
+  // other, and `https:` the reverse, so both kinds of page count (SPEC 7.8).
+  it.each([
+    ["a user and a password", "https://user:s3cr3t@example.test/auth"],
+    ["a password", "https://:s3cr3t@example.test/auth"],
+    ["a user, relative to the scheme", "//s3cr3t@example.test/auth"],
+    ["a user, after `http:` alone", "http:user:s3cr3t@example.test/auth"],
+    ["a user, after `http:/`", "http:/user:s3cr3t@example.test/auth"],
+    ["a user, after `https:` alone", "https:user:s3cr3t@example.test/auth"],
+  ])("refuses an endpoint with %s, without quoting it", async (_name, authEndpoint) => {
+    const csrfHeader = vi.fn(() => null);
+    expect(await authorizeChannel(PARAMS, { ...base, authEndpoint, csrfHeader })).toEqual({
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization failed: The authorization endpoint must not contain credentials.",
+      },
+    });
+    expect(csrfHeader).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // The second is a path on an HTTP page, and an invalid host on any other.
+  it.each(["http://[s3cr3t", "http:user:s3cr3t@[example.test/auth"])(
+    "refuses an endpoint that is not a URL, without quoting it: %s",
+    async (authEndpoint) => {
+      expect(await authorizeChannel(PARAMS, { ...base, authEndpoint })).toEqual({
+        ok: false,
+        error: {
+          code: "PUSHER_CHANNEL_AUTH_FAILED",
+          message: "Channel authorization failed: The authorization endpoint is not a valid URL.",
+        },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("asks for the CSRF header of the actual endpoint", async () => {
     const csrfHeader = vi.fn(() => ["X-XSRF-TOKEN", "auto"] as const);
@@ -84,6 +129,56 @@ describe("authorizeChannel", () => {
       ok: false,
       error: { code: "PUSHER_CHANNEL_AUTH_FAILED", message: expect.any(String), ...extra },
     });
+  });
+
+  // On a presence channel pusher-js parses `channel_data` where an error is
+  // lost, and the channel then stays pending. V8 would quote it in the message.
+  it.each([
+    ["an object", { user_id: "secret" }],
+    ["not JSON", "secret"],
+    ["not an object", "1"],
+    ["null", "null"],
+    ["an array", "[]"],
+  ])("rejects a presence channel_data that is %s, without quoting it", async (_name, channel_data) => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ auth: "k:sig", channel_data })));
+    expect(await authorizeChannel(PRESENCE, base)).toEqual({
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization response has an invalid `channel_data`.",
+        status: 200,
+      },
+    });
+  });
+
+  // Without one, pusher-js wants a signed-in user, which is out of scope.
+  it.each([["null", null], ["missing", undefined]])("rejects a presence channel_data that is %s", async (_name, channel_data) => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ auth: "k:sig", channel_data })));
+    expect(await authorizeChannel(PRESENCE, base)).toEqual({
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization response has no `channel_data`.",
+        status: 200,
+      },
+    });
+  });
+
+  it("passes on a presence channel_data that is a JSON object", async () => {
+    const channel_data = '{"user_id":"1","user_info":{}}';
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ auth: "k:sig", channel_data })));
+    expect(await authorizeChannel(PRESENCE, base)).toEqual({ ok: true, result: { auth: "k:sig", channel_data } });
+  });
+
+  // pusher-php-server signs custom data for any channel, and pusher-js sends it
+  // without parsing it. Whether it is accepted is up to the server: both
+  // Reverbs refuse these two values with a 4200.
+  it.each([
+    ["not JSON", "custom"],
+    ["not an object", "1"],
+  ])("passes on the channel_data of a private channel that is %s", async (_name, channel_data) => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ auth: "k:sig", channel_data })));
+    expect(await authorizeChannel(PARAMS, base)).toEqual({ ok: true, result: { auth: "k:sig", channel_data } });
   });
 
   // The JSON parser of V8 quotes the input in its message.
@@ -139,7 +234,15 @@ describe("authorization inside a shared connection", () => {
     core.subscribe({ appKey: uniqueKey(), host: "h", channel: "private-x", authorizer });
     await flush();
     const client = FakePusher.last;
-    const callback = vi.fn();
+    // As in pusher-js, the channel is pending while it is authorized, and an
+    // error ends the subscription.
+    const channel = client.channels.get("private-x")!;
+    channel.subscriptionPending = true;
+    const callback = vi.fn((error: Error | null) => {
+      if (!error) return;
+      channel.subscriptionPending = false;
+      channel.emit("pusher:subscription_error", { type: "AuthError", error: error.message });
+    });
     client.options.channelAuthorization.customHandler(PARAMS, callback);
     return { core, client, callback, answer: (v: { auth: string }) => answer(v), refuse: (e: unknown) => refuse(e) };
   }
@@ -149,6 +252,24 @@ describe("authorization inside a shared connection", () => {
     answer({ auth: "sig" });
     await flush();
     expect(callback).toHaveBeenCalledWith(null, { auth: "sig" });
+  });
+
+  it("discards an answer once a late success has subscribed the channel", async () => {
+    const { core, client, callback, refuse } = await setup();
+    client.channels.get("private-x")!.succeed(); // of a subscription taken as rejected (SPEC 6.6)
+    refuse(new Error("denied"));
+    await flush();
+    expect(callback).not.toHaveBeenCalled();
+    expect(core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it("discards an answer for a channel that pusher-js has dropped", async () => {
+    const { core, client, callback, answer } = await setup();
+    client.channels.get("private-x")!.succeed();
+    core.unsubscribe(); // subscribed, so pusher-js drops it at once
+    answer({ auth: "sig" });
+    await flush();
+    expect(callback).not.toHaveBeenCalled(); // pusher-js would subscribe it again, for nobody
   });
 
   it("exposes the typed cause to the subscriber", async () => {
@@ -170,6 +291,19 @@ describe("authorization inside a shared connection", () => {
     expect(callback).not.toHaveBeenCalled();
   });
 
+  it("authorizes with the values it was given, even if the caller changes its object later", async () => {
+    const fetchMock: ReturnType<typeof vi.fn> = vi.fn(async () => new Response(JSON.stringify({ auth: "k:sig" })));
+    vi.stubGlobal("fetch", fetchMock);
+    const authHeaders = { Authorization: "Bearer A" };
+    new PusherChannelCore().subscribe({ appKey: uniqueKey(), host: "h", channel: "private-x", authHeaders });
+    authHeaders.Authorization = "Bearer B"; // while pusher-js loads
+    await flush();
+    authHeaders.Authorization = "Bearer C"; // once the socket is open
+    FakePusher.last.options.channelAuthorization.customHandler(PARAMS, () => {});
+    await flush();
+    expect(fetchMock.mock.calls[0][1].headers.get("authorization")).toBe("Bearer A");
+  });
+
   it("does not remember a failure for a channel nobody holds any more", async () => {
     const { core, client, callback, refuse } = await setup();
     core.unsubscribe();
@@ -177,5 +311,208 @@ describe("authorization inside a shared connection", () => {
     await flush();
     expect(callback).toHaveBeenCalledWith(expect.any(Error), null);
     expect(client.channel("private-x")).toBeUndefined();
+  });
+});
+
+// Reverb refuses a signature with a `pusher:error` 4009 that names no channel,
+// and answers subscriptions in order, except for a presence success that it
+// may send late (SPEC 6.6). These tests send any answer late at will.
+describe("a signature the server refuses", () => {
+  const REFUSAL = { type: "PusherError", data: { code: 4009, message: "Connection is unauthorized" } };
+  const REFUSED = { code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "Connection is unauthorized", pusherCode: 4009 };
+  const authorizer = async () => ({ auth: "k:sig" });
+  let appKey: string;
+
+  beforeEach(() => {
+    FakePusher.instances = [];
+    vi.stubGlobal("Pusher", FakePusher);
+    appKey = uniqueKey();
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  function request(channel: string) {
+    return { appKey, host: "h", channel, authorizer };
+  }
+
+  /** Let pusher-js sign the subscription and send it. */
+  async function sign(client: FakePusher, channel: string): Promise<void> {
+    client.channels.get(channel)!.subscriptionPending = true;
+    client.options.channelAuthorization.customHandler({ socketId: "1.1", channelName: channel }, () => {});
+    await flush();
+  }
+
+  async function sent(channel: string) {
+    const core = new PusherChannelCore();
+    core.subscribe(request(channel));
+    await flush();
+    await sign(FakePusher.last, channel);
+    return { core, client: FakePusher.last };
+  }
+
+  /** pusher-js hands the answer to the channel before the connection's other listeners. */
+  function succeed(client: FakePusher, channel: string): void {
+    client.channels.get(channel)!.succeed();
+    client.connection.emit("message", { event: "pusher_internal:subscription_succeeded", channel });
+  }
+
+  it("takes it as the refusal of the oldest subscription, which an equal subscribe() retries", async () => {
+    const keeper = new PusherChannelCore();
+    keeper.subscribe(request("orders"));
+    const { core, client } = await sent("private-x");
+    client.channels.get("orders")!.succeed();
+
+    client.connection.emit("error", REFUSAL);
+    expect(core).toMatchObject({ subscribed: false, error: REFUSED });
+    expect(client.channels.get("private-x")!.subscriptionPending).toBe(false);
+    expect(keeper).toMatchObject({ subscribed: true, error: null });
+
+    core.subscribe(request("private-x"));
+    expect(core.error).toBeNull();
+  });
+
+  it("passes it on when the subscription it was taken for succeeds after all", async () => {
+    const a = await sent("private-a");
+    const b = await sent("private-b");
+    a.client.connection.emit("error", REFUSAL);
+    expect(a.core.error).toEqual(REFUSED);
+    expect(b.core.error).toBeNull();
+
+    succeed(a.client, "private-a");
+    expect(a.core).toMatchObject({ subscribed: true, error: null });
+    expect(b.core).toMatchObject({ subscribed: false, error: REFUSED });
+  });
+
+  it("counts a rejection by name as an answer", async () => {
+    const x = await sent("private-x");
+    const y = await sent("private-y");
+    x.client.channels.get("private-x")!.emit("pusher:subscription_error", { error: "Over quota" });
+    x.client.connection.emit("message", { event: "pusher:subscription_error", channel: "private-x" });
+    x.client.connection.emit("error", REFUSAL);
+    expect(x.core.error).toEqual({ code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "Over quota" });
+    expect(y.core.error).toEqual(REFUSED);
+  });
+
+  it("does not pass it on once the refused subscription has been sent again", async () => {
+    const x = await sent("private-x");
+    x.client.connection.emit("error", REFUSAL);
+    x.core.subscribe(request("private-x"));
+    await flush();
+    await sign(x.client, "private-x");
+    const y = await sent("private-y");
+
+    succeed(x.client, "private-x");
+    expect(x.core).toMatchObject({ subscribed: true, error: null });
+    expect(y.core.error).toBeNull();
+
+    x.core.unsubscribe(); // subscribed now, so pusher-js unsubscribes it at once
+    expect(x.client.channel("private-x")).toBeUndefined();
+  });
+
+  it("passes it on when the subscription it was taken for, sent again meanwhile, is answered twice", async () => {
+    const a = await sent("private-a");
+    const b = await sent("private-b");
+    a.client.connection.emit("error", REFUSAL); // b's, but taken for a
+    a.core.subscribe(request("private-a")); // the retry the README advises
+    await flush();
+    await sign(a.client, "private-a");
+
+    succeed(a.client, "private-a"); // the late answer to the first one
+    expect(a.core).toMatchObject({ subscribed: true, error: null });
+    expect(b.core.error).toBeNull();
+    succeed(a.client, "private-a");
+    expect(b.core).toMatchObject({ subscribed: false, error: REFUSED });
+  });
+
+  it("passes it on when another holder sent the subscription again", async () => {
+    const a = await sent("private-a");
+    const b = await sent("private-b");
+    a.client.connection.emit("error", REFUSAL);
+    const joiner = new PusherChannelCore();
+    joiner.subscribe(request("private-a"));
+    await flush();
+    await sign(a.client, "private-a"); // pusher-js sends a channel that is neither pending nor subscribed
+
+    succeed(a.client, "private-a");
+    succeed(a.client, "private-a");
+    expect(a.core).toMatchObject({ subscribed: true, error: null });
+    expect(joiner).toMatchObject({ subscribed: true, error: null });
+    expect(b.core.error).toEqual(REFUSED);
+  });
+
+  it("keeps a channel that nobody holds until its answer, so that pusher-js can unsubscribe it", async () => {
+    const a = await sent("private-a");
+    const b = await sent("private-b");
+    a.client.connection.emit("error", REFUSAL);
+    a.core.unsubscribe();
+    expect(a.client.channel("private-a")).toBeDefined();
+
+    succeed(a.client, "private-a"); // the server had accepted it
+    expect(a.client.channel("private-a")).toBeUndefined();
+    expect(b.core.error).toEqual(REFUSED);
+  });
+
+  it("lets pusher-js cancel such a channel once it is sent again", async () => {
+    const x = await sent("private-x");
+    x.client.connection.emit("error", REFUSAL);
+    x.core.subscribe(request("private-x"));
+    await flush();
+    x.client.channels.get("private-x")!.subscriptionPending = true; // pusher-js sends it again
+    const unsubscribe = vi.spyOn(x.client, "unsubscribe");
+    x.core.unsubscribe();
+    expect(unsubscribe).toHaveBeenCalledWith("private-x"); // which only cancels a pending one
+  });
+
+  it("does not keep such a channel past its socket", async () => {
+    const a = await sent("private-a");
+    a.client.connection.emit("error", REFUSAL);
+    a.core.unsubscribe();
+    a.client.connection.go("connected"); // no answer comes on a new socket
+    expect(a.client.channel("private-a")).toBeUndefined();
+  });
+
+  it("only records it for a subscription whose channel pusher-js has dropped", async () => {
+    const a = await sent("private-a");
+    // A second subscription of the channel is sent, as an older channel object
+    // can still do.
+    await sign(a.client, "private-a");
+    succeed(a.client, "private-a"); // the answer to the first
+    a.core.unsubscribe(); // subscribed, so pusher-js drops it at once
+    const b = await sent("private-b");
+
+    expect(() => a.client.connection.emit("error", REFUSAL)).not.toThrow();
+    expect(b.core.error).toBeNull();
+    // The second one is answered by name after all.
+    a.client.connection.emit("message", { event: "pusher_internal:subscription_succeeded", channel: "private-a" });
+    expect(b.core.error).toEqual(REFUSED);
+  });
+
+  it("does not keep it for a channel that nobody holds any more", async () => {
+    const { core, client } = await sent("private-x");
+    core.unsubscribe(); // pending, so pusher-js keeps the channel
+    client.connection.emit("error", REFUSAL);
+    expect(client.channels.get("private-x")!.subscriptionPending).toBe(false);
+
+    const late = new PusherChannelCore();
+    late.subscribe(request("private-x"));
+    await flush();
+    client.channels.get("private-x")!.emit("pusher:subscription_error", { error: "refused by name" });
+    expect(late.error).toEqual({ code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "refused by name" });
+  });
+
+  it("reports it as a connection error when no subscription waits for an answer", async () => {
+    const { core, client } = await sent("private-x");
+    succeed(client, "private-x");
+    client.connection.emit("error", REFUSAL);
+    expect(core).toMatchObject({
+      subscribed: true,
+      error: { code: "PUSHER_CHANNEL_CONNECTION_ERROR", message: "Connection is unauthorized", pusherCode: 4009 },
+    });
+  });
+
+  it("does not take it for a subscription sent on a socket that is gone", async () => {
+    const { core, client } = await sent("private-x");
+    client.connection.go("connected");
+    client.connection.emit("error", REFUSAL);
+    expect(core.error?.code).toBe("PUSHER_CHANNEL_CONNECTION_ERROR");
   });
 });

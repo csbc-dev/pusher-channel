@@ -46,6 +46,8 @@ On Windows, start vitest from a path with an upper-case drive letter (`C:\...`).
 - **`self.origin`, not `location.origin`.** Only the former is opaque in a sandboxed frame, where reading cookies throws. happy-dom lacks it, so the tests stub it.
 - **`redirect: "error"` in `authorizeChannel.ts`.** A redirect would carry the headers to an origin that was not checked (SPEC 7.3).
 - **The `message` handler in `connectionPool.ts`.** A rejection sent by the server leaves `subscriptionPending` set, and `pusher-js` then never sends the next subscription.
+- **`_sweep()` keeps a refused channel that nobody holds.** The 4009 may have been another subscription's (SPEC 6.6), so the server may still hold this one, and `pusher-js` ignores a success for a channel it has dropped. It stays until it is answered or the connection state changes.
+- **The early return in `_answered()`.** It keeps the refusal taken for an earlier subscription of the same channel: the answer may be that subscription's late success, and only a further answer tells (SPEC 6.6).
 - **`authHeaders` and `authorizer` have no attribute.** Credentials must not reach markup.
 - **An incomplete element is idle, not an error.** Frameworks stamp attributes one at a time.
 - **The authorization response body is not put into `error`.** It may hold application details.

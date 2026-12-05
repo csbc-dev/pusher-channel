@@ -113,9 +113,14 @@ describe("<pusher-channel>", () => {
     expect(FakePusher.instances).toHaveLength(1);
   });
 
-  it("reports an unusable port", async () => {
+  it("reports an unusable port, and only once", async () => {
     const element = await mount({ port: "abc" });
     expect(element.error?.code).toBe("PUSHER_CHANNEL_INVALID_OPTIONS");
+    const errors = vi.fn();
+    element.addEventListener("pusher-channel:error", errors);
+    element.events = "A";
+    await flush();
+    expect(errors).not.toHaveBeenCalled();
   });
 
   it("stamps attributes one by one without opening intermediate sockets", async () => {
@@ -130,6 +135,22 @@ describe("<pusher-channel>", () => {
     const element = await mount();
     const channel = FakePusher.last.channels.get("orders")!;
     channel.succeed();
+    const changed = vi.fn();
+    element.addEventListener("pusher-channel:subscribed-changed", changed);
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    parent.append(element);
+    await flush();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("survives a move after another element restored a failed subscription", async () => {
+    const element = await mount();
+    const channel = FakePusher.last.channels.get("orders")!;
+    channel.emit("pusher:subscription_error", {});
+    await mount(); // joining makes pusher-js authorize the channel again
+    channel.succeed();
+    expect(element).toMatchObject({ subscribed: true, error: null });
     const changed = vi.fn();
     element.addEventListener("pusher-channel:subscribed-changed", changed);
     const parent = document.createElement("div");
@@ -174,6 +195,43 @@ describe("<pusher-channel>", () => {
     document.body.append(element);
     await flush();
     expect(element.connectionState).toBe("initialized");
+  });
+
+  // Unlike the commands of the Core (SPEC 4.10), these wait for the microtask.
+  it("applies its commands in the coalesced microtask, where the last one counts", async () => {
+    const element = await mount();
+    FakePusher.last.channels.get("orders")!.succeed();
+    const changed = vi.fn();
+    element.addEventListener("pusher-channel:subscribed-changed", changed);
+    element.unsubscribe();
+    element.subscribe();
+    expect(element.subscribed).toBe(true);
+    await flush();
+    expect(changed).not.toHaveBeenCalled();
+
+    element.subscribe();
+    element.unsubscribe();
+    expect(element.subscribed).toBe(true);
+    await flush();
+    expect(element.subscribed).toBe(false);
+  });
+
+  it("keeps a command given while the element is out of the document", async () => {
+    const early = document.createElement("pusher-channel") as PusherChannel;
+    Object.assign(early, { appKey, host: "ws.test", channel: "orders", manual: true });
+    early.subscribe();
+    await flush(); // the page awaits something before inserting it
+    document.body.append(early);
+    await flush();
+    expect(early.connectionState).toBe("connecting");
+
+    const late = await mount({ channel: "invoices" });
+    late.remove();
+    late.unsubscribe(); // given after the removal, so the removal does not end it
+    await flush();
+    document.body.append(late);
+    await flush();
+    expect(late.connectionState).toBe("initialized");
   });
 
   it("retries a failed subscription on subscribe()", async () => {

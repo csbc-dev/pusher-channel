@@ -40,7 +40,10 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
   private _events: ReadonlySet<string> = new Set();
   private _lease: ChannelLease | null = null;
   private _unbind: (() => void) | null = null;
-  /** Invalidates an in-flight SDK load when the request changes under it. */
+  /**
+   * Counts requests. Work for an older request, such as an SDK load or a
+   * handler that pusher-js still calls, stops when it sees a newer number.
+   */
   private _generation = 0;
 
   constructor(target?: EventTarget) {
@@ -61,38 +64,26 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
    * Otherwise the previous subscription is dropped first.
    */
   subscribe(options: PusherSubscriptionOptions): void {
-    const problem = validate(options);
-    if (problem) {
-      this.unsubscribe();
-      this._setError(channelError("PUSHER_CHANNEL_INVALID_OPTIONS", problem));
+    const request = readOptions(options);
+    if (typeof request === "string") {
+      // Straight from the previous error to this one, without `null` between.
+      this._drop(channelError("PUSHER_CHANNEL_INVALID_OPTIONS", request));
       return;
     }
-    this._events = new Set(options.events);
-    const key = JSON.stringify([connectionKey(options), options.channel]);
+    this._events = new Set(request.events);
+    const key = JSON.stringify([connectionKey(request), request.channel]);
     if (key === this._key && !this._failed) return;
 
-    this.unsubscribe();
+    // A listener that made another request meanwhile wins (SPEC 4.10).
+    if (!this._drop(null)) return;
     this._key = key;
-    this._channelName = options.channel;
-    void this._open(options, this._generation);
+    this._channelName = request.channel;
+    void this._open(request, this._generation);
   }
 
   /** Drop the subscription and clear everything learned from it. */
   unsubscribe(): void {
-    this._generation++;
-    this._key = null;
-    this._failed = false;
-    this._unbind?.();
-    this._unbind = null;
-    this._lease?.release();
-    this._lease = null;
-    // Data of one channel must not stay visible under the next one.
-    this._setSubscribed(false);
-    this._setMembers([]);
-    this._setMe(null);
-    if (this._message !== null) this._setMessage(null);
-    this._setError(null);
-    this._setConnectionState("initialized");
+    this._drop(null);
   }
 
   /**
@@ -127,12 +118,57 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     if (generation !== this._generation) return;
     let lease: ChannelLease;
     try {
-      lease = acquireChannel(Pusher, options, options.channel);
+      lease = acquireChannel(Pusher, options, options.channel, (event, data) => {
+        this._deliver(event, data);
+      });
     } catch (cause) {
       this._fail(channelError("PUSHER_CHANNEL_SUBSCRIBE_FAILED", messageOf(cause)));
       return;
     }
-    this._attach(lease);
+    // Acquiring can connect the socket, and a listener of that can make
+    // another request.
+    if (generation !== this._generation) {
+      lease.release();
+      return;
+    }
+    this._attach(lease, generation);
+  }
+
+  /**
+   * Drop the subscription, clear everything learned from it, and set `error`.
+   * Returns false when a listener made another request meanwhile.
+   */
+  private _drop(error: PusherChannelError | null): boolean {
+    const generation = ++this._generation;
+    this._key = null;
+    this._failed = false;
+    this._unbind?.();
+    this._unbind = null;
+    this._lease?.release();
+    this._lease = null;
+    // Data of one channel must not stay visible under the next one.
+    return this._update(
+      generation,
+      () => this._setSubscribed(false),
+      () => this._setMembers([]),
+      () => this._setMe(null),
+      () => { if (this._message !== null) this._setMessage(null); },
+      () => this._setError(error),
+      () => this._setConnectionState("initialized"),
+    );
+  }
+
+  /**
+   * Run the steps of a request in order. A listener can make another request
+   * from inside any step, and then the rest is skipped (SPEC 4.10). Returns
+   * whether the request is still the current one.
+   */
+  private _update(generation: number, ...steps: (() => void)[]): boolean {
+    for (const step of steps) {
+      if (generation !== this._generation) return false;
+      step();
+    }
+    return generation === this._generation;
   }
 
   private _fail(error: PusherChannelError): void {
@@ -140,48 +176,67 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     this._setError(error);
   }
 
-  private _attach(lease: ChannelLease): void {
+  /** Receives every event of the channel from the pool. */
+  private _deliver(event: string, data: unknown): void {
+    if (event.startsWith("pusher:") || event.startsWith("pusher_internal:")) return;
+    if (this._events.size > 0 && !this._events.has(event)) return;
+    this._setMessage({ event, data });
+  }
+
+  private _attach(lease: ChannelLease, generation: number): void {
     const { client, channel } = lease;
     this._lease = lease;
+    // pusher-js still calls a handler that was unbound during the same event,
+    // so every handler goes through this.
+    const update = (...steps: (() => void)[]): void => {
+      this._update(generation, ...steps);
+    };
 
-    const syncMembers = (): void => {
+    const syncMembers = (): void => update(() => {
       const members: ChannelMember[] = [];
       channel.members?.each((member) => members.push(member));
       this._setMembers(members);
-    };
-    const onSubscribed = (): void => {
-      syncMembers();
-      this._setMe(channel.members?.me ?? null);
-      this._setError(null);
-      this._setSubscribed(true);
-    };
-    const onSubscriptionError = (raw: any): void => {
-      this._setSubscribed(false);
-      this._fail(lease.authFailure() ?? channelError(
+    });
+    const onSubscribed = (): void => update(
+      () => {
+        // Also when a reconnect or another holder caused the retry (SPEC 6.3).
+        this._failed = false;
+        syncMembers();
+      },
+      () => {
+        const me = channel.members?.me;
+        // pusher-js keeps `user_id` as the authorization response typed it, but
+        // the ids in `members` are object keys (SPEC 3.6).
+        this._setMe(me ? { id: String(me.id), info: me.info } : null);
+      },
+      () => this._setError(null),
+      () => this._setSubscribed(true),
+    );
+    const onSubscriptionError = (raw: any): void => update(
+      () => this._setSubscribed(false),
+      () => this._fail(lease.failure() ?? channelError(
         "PUSHER_CHANNEL_SUBSCRIBE_FAILED",
         typeof raw?.error === "string" ? raw.error : "The subscription was rejected.",
-      ));
-    };
-    const onEvent = (event: string, data: unknown): void => {
-      if (event.startsWith("pusher:") || event.startsWith("pusher_internal:")) return;
-      if (this._events.size > 0 && !this._events.has(event)) return;
-      this._setMessage({ event, data });
-    };
-    const onStateChange = (change: { current: string }): void => {
+      )),
+    );
+    const onStateChange = ({ current }: { current: string }): void => update(
       // With the subscription still held, these two mean the server refused the
       // connection or no transport is usable; pusher-js does not retry either.
-      this._failed = change.current === "disconnected" || change.current === "failed";
+      () => { this._failed = current === "disconnected" || current === "failed"; },
       // pusher-js drops `subscribed` without emitting anything on the channel.
-      if (change.current !== "connected") {
-        this._setSubscribed(false);
-        this._setMembers([]);
-        this._setMe(null);
-      }
-      this._setConnectionState(change.current as PusherConnectionState);
+      ...(current === "connected" ? [] : [
+        () => this._setSubscribed(false),
+        () => this._setMembers([]),
+        () => this._setMe(null),
+      ]),
+      () => this._setConnectionState(current as PusherConnectionState),
+    );
+    const onConnectionError = (raw: unknown): void => {
+      // The holders of that subscription report it (SPEC 6.6).
+      if (lease.isRejection(raw)) return;
+      update(() => this._setError(fromConnectionError(raw)));
     };
-    const onConnectionError = (raw: unknown): void => this._setError(fromConnectionError(raw));
 
-    channel.bind_global(onEvent);
     channel.bind("pusher:subscription_succeeded", onSubscribed);
     channel.bind("pusher:subscription_error", onSubscriptionError);
     channel.bind("pusher:member_added", syncMembers);
@@ -189,7 +244,6 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     client.connection.bind("state_change", onStateChange);
     client.connection.bind("error", onConnectionError);
     this._unbind = () => {
-      channel.unbind_global(onEvent);
       channel.unbind("pusher:subscription_succeeded", onSubscribed);
       channel.unbind("pusher:subscription_error", onSubscriptionError);
       channel.unbind("pusher:member_added", syncMembers);
@@ -198,9 +252,11 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
       client.connection.unbind("error", onConnectionError);
     };
 
-    this._setConnectionState(client.connection.state as PusherConnectionState);
-    // Joining a channel another element already holds emits no success event.
-    if (channel.subscribed) onSubscribed();
+    update(
+      () => this._setConnectionState(client.connection.state as PusherConnectionState),
+      // Joining a channel another element already holds emits no success event.
+      () => { if (channel.subscribed) onSubscribed(); },
+    );
   }
 
   private _emit(event: string, detail: unknown): void {
@@ -239,23 +295,76 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     this._emit("me-changed", value);
   }
 
+  // By value, because pusher-js reports one close twice (SPEC 3.4). Every
+  // error comes from channelError(), so equal errors list their keys in the
+  // same order.
   private _setError(value: PusherChannelError | null): void {
-    if (this._error === null && value === null) return;
+    if (JSON.stringify(value) === JSON.stringify(this._error)) return;
     this._error = value;
     this._emit("error", value);
   }
 }
 
+/**
+ * Copy the options, then check the copy. A getter can give another value each
+ * time it is read, so each option is read once (SPEC 5.5). Returns the copy, or
+ * what is wrong with it.
+ */
+function readOptions(options: PusherSubscriptionOptions): PusherSubscriptionOptions | string {
+  // Reading a field of `null` or `undefined` would throw (SPEC 6.1).
+  if (typeof options !== "object" || options === null) return "`options` must be an object.";
+  const request = copyOptions(options);
+  return validate(request) ?? request;
+}
+
+/** `null` counts as an omitted field (SPEC 4.9). */
 function validate(options: PusherSubscriptionOptions): string | null {
-  const { appKey, channel, host, cluster, scheme, port } = options;
+  // A wrong type in `events` or in `authorizer` would make subscribe() throw
+  // further on (SPEC 6.1).
+  const { appKey, channel, host, cluster, scheme, port, events, authorizer } = options;
   if (!appKey) return "`appKey` is required.";
   if (!channel) return "`channel` is required.";
+  // Another type could make startsWith() below throw (SPEC 6.1), or pass it and
+  // still look encrypted to pusher-js, which tests a name with indexOf().
+  if (typeof channel !== "string") return "`channel` must be a string.";
+  // A build of pusher-js that supports them can take a signature and still
+  // send nothing, and SPEC 6.6 counts it as sent. Out of scope (SPEC 4.11).
+  if (channel.startsWith("private-encrypted-")) return "Encrypted channels (`private-encrypted-`) are not supported.";
   if (!host && !cluster) return "Either `host` or `cluster` is required.";
-  if (scheme !== undefined && scheme !== "http" && scheme !== "https") {
+  if (scheme != null && scheme !== "http" && scheme !== "https") {
     return "`scheme` must be \"http\" or \"https\".";
   }
-  if (port !== undefined && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
+  if (port != null && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
     return "`port` must be an integer between 1 and 65535.";
   }
+  if (events != null && !Array.isArray(events)) return "`events` must be an array of event names.";
+  if (authorizer != null && typeof authorizer !== "function") return "`authorizer` must be a function.";
   return null;
+}
+
+/**
+ * The pool keys a socket by these values and authorizes with them for the life
+ * of the page, so a later change to the caller's object must not reach them
+ * (SPEC 5.5). Each field is read once, by name, so inherited fields and
+ * accessors count; the type stops a new option from compiling until it is
+ * listed here. `events` is read at once and needs no copy.
+ */
+function copyOptions(options: PusherSubscriptionOptions): PusherSubscriptionOptions {
+  const { authHeaders } = options;
+  const copy: { [K in keyof Required<PusherSubscriptionOptions>]: PusherSubscriptionOptions[K] } = {
+    appKey: options.appKey,
+    host: options.host,
+    port: options.port,
+    scheme: options.scheme,
+    path: options.path,
+    cluster: options.cluster,
+    authEndpoint: options.authEndpoint,
+    authHeaders: authHeaders && { ...authHeaders },
+    authorizer: options.authorizer,
+    identity: options.identity,
+    csrfHeader: options.csrfHeader,
+    channel: options.channel,
+    events: options.events,
+  };
+  return copy;
 }

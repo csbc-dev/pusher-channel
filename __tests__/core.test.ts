@@ -65,17 +65,82 @@ describe("PusherChannelCore", () => {
     it.each<[string, Partial<PusherSubscriptionOptions>]>([
       ["`appKey`", { appKey: "" }],
       ["`channel`", { channel: "" }],
+      // A value of another type is refused as not a string (SPEC 4.11), whether
+      // startsWith() would throw on it (SPEC 6.1) or not.
+      ["`channel`", { channel: 5 as never }],
+      ["`channel`", { channel: new String("private-encrypted-x") as never }],
+      // Also with a build of pusher-js that supports them (SPEC 4.11).
+      ["`private-encrypted-`", { channel: "private-encrypted-x" }],
       ["`host` or `cluster`", { host: undefined }],
       ["`scheme`", { scheme: "ws" as never }],
       ["`port`", { port: 0 }],
       ["`port`", { port: 65536 }],
       ["`port`", { port: Number.NaN }],
+      ["`events`", { events: "A B" as never }],
+      ["`events`", { events: 5 as never }],
+      ["`events`", { events: new Set(["A"]) as never }],
+      ["`authorizer`", { authorizer: "x" as never }],
     ])("rejects an invalid %s through `error`", async (text, extra) => {
       core.subscribe({ ...options, ...extra });
       await flush();
       expect(core.error?.code).toBe("PUSHER_CHANNEL_INVALID_OPTIONS");
       expect(core.error?.message).toContain(text);
       expect(FakePusher.instances).toHaveLength(0);
+    });
+
+    it.each([
+      "host", "port", "scheme", "path", "cluster", "authEndpoint", "authHeaders", "authorizer", "identity",
+      "csrfHeader", "events",
+    ])("treats a null `%s` as omitted", async (name) => {
+      const { client } = await open({ cluster: "eu", [name]: null } as never);
+      expect(core.error).toBeNull();
+      expect(Object.values(client.options)).not.toContain(null);
+      expect(connectionKey(options)).toBe(connectionKey({ ...options, [name]: undefined } as never));
+    });
+
+    it.each([undefined, null, "orders"])("rejects %j as options without throwing", (value) => {
+      core.subscribe(value as never);
+      expect(core.error).toEqual({
+        code: "PUSHER_CHANNEL_INVALID_OPTIONS", message: "`options` must be an object.",
+      });
+    });
+
+    it("replaces an error without passing through null, and repeats none for the same input", async () => {
+      const { channel } = await open();
+      channel.emit("pusher:subscription_error", { error: "nope" });
+      const errors: unknown[] = [];
+      core.addEventListener("pusher-channel:error", (e) => errors.push((e as CustomEvent).detail?.message));
+      core.subscribe({ ...options, port: 0 });
+      core.subscribe({ ...options, port: 0, events: ["A"] });
+      core.subscribe({ ...options, scheme: "ws" as never });
+      expect(errors).toEqual([expect.stringContaining("`port`"), expect.stringContaining("`scheme`")]);
+    });
+
+    it("reads options that are not own properties", async () => {
+      core.subscribe(Object.create(options));
+      await flush();
+      expect(FakePusher.last.appKey).toBe(options.appKey);
+      expect(FakePusher.last.options.wsHost).toBe("ws.test");
+      expect(FakePusher.last.channels.has("orders")).toBe(true);
+    });
+
+    it("reads each option once, so that it uses the values it checked", async () => {
+      const reads: Record<string, number> = {};
+      // From the second read on, these would be refused (SPEC 4.11) or make
+      // subscribe() throw (SPEC 6.1).
+      const later: Record<string, unknown> = { channel: "private-encrypted-x", events: 5 };
+      const changing = new Proxy({ ...options, events: [], authHeaders: { A: "1" } }, {
+        get: (target, name: string) => {
+          reads[name] = (reads[name] ?? 0) + 1;
+          return reads[name] > 1 && name in later ? later[name] : target[name as keyof typeof target];
+        },
+      });
+      core.subscribe(changing);
+      await flush();
+      expect(Math.max(...Object.values(reads))).toBe(1);
+      expect(reads).toMatchObject({ channel: 1, events: 1, authHeaders: 1 });
+      expect(core.error).toBeNull();
+      expect([...FakePusher.last.channels.keys()]).toEqual(["orders"]);
     });
 
     it("maps a self-hosted server onto pusher-js options", async () => {
@@ -138,6 +203,108 @@ describe("PusherChannelCore", () => {
       expect(core.message).toEqual({ event: "B", data: 2 });
       expect(FakePusher.instances).toHaveLength(1);
     });
+
+    it("delivers an event to every holder, even when one leaves inside its listener", async () => {
+      const { channel } = await open();
+      const other = new PusherChannelCore();
+      other.subscribe(options);
+      await flush();
+      core.addEventListener("pusher-channel:message", () => core.unsubscribe(), { once: true });
+      channel.emit("E", 1);
+      expect(other.message).toEqual({ event: "E", data: 1 });
+    });
+
+    it("does not deliver an event to a holder that left while it was being delivered", async () => {
+      const { channel } = await open();
+      const other = new PusherChannelCore();
+      other.subscribe(options);
+      await flush();
+      core.addEventListener("pusher-channel:message", () => other.unsubscribe(), { once: true });
+      channel.emit("E", 1);
+      expect(other.message).toBeNull();
+    });
+  });
+
+  // A listener may call subscribe() or unsubscribe() while an update is being
+  // dispatched; nothing of the request it replaced may follow (SPEC 4.10).
+  describe("a listener that makes another request", () => {
+    const presence = (...ids: string[]) => ({
+      me: { id: ids[0], info: {} },
+      each: (callback: (member: { id: string; info: unknown }) => void) => {
+        for (const id of ids) callback({ id, info: {} });
+      },
+    });
+
+    it("leaves the Core idle when it unsubscribes as the subscription succeeds", async () => {
+      const { channel } = await open({ channel: "presence-x" });
+      core.addEventListener("pusher-channel:members-changed", () => core.unsubscribe(), { once: true });
+      channel.succeed(presence("1", "2"));
+      expect(core).toMatchObject({
+        connectionState: "initialized", subscribed: false, members: [], me: null, error: null,
+      });
+    });
+
+    it("leaves no member of the old channel when it moves to another one", async () => {
+      const { client, channel } = await open({ channel: "presence-x" });
+      core.addEventListener("pusher-channel:members-changed", () => {
+        core.subscribe({ ...options, channel: "presence-y" });
+      }, { once: true });
+      channel.succeed(presence("1", "2"));
+      await flush();
+      client.channels.get("presence-y")!.emit("pusher:subscription_error", { error: "refused" });
+      expect(core).toMatchObject({ subscribed: false, members: [], me: null });
+    });
+
+    it("leaves the Core idle when it unsubscribes as the connection drops", async () => {
+      const { client, channel } = await open();
+      client.connection.go("connected");
+      channel.succeed();
+      core.addEventListener("pusher-channel:subscribed-changed", () => core.unsubscribe(), { once: true });
+      client.connection.go("connecting");
+      expect(core.connectionState).toBe("initialized");
+    });
+
+    it("leaves the Core idle when it unsubscribes while the Core joins a held channel", async () => {
+      const { channel } = await open();
+      channel.succeed();
+      const late = new PusherChannelCore();
+      late.addEventListener("pusher-channel:connection-state-changed", () => late.unsubscribe(), { once: true });
+      late.subscribe(options);
+      await flush();
+      expect(late).toMatchObject({ connectionState: "initialized", subscribed: false });
+    });
+
+    it("stops another holder whose handler pusher-js still calls in the same event", async () => {
+      const { channel } = await open();
+      const other = new PusherChannelCore();
+      other.subscribe(options);
+      await flush();
+      core.addEventListener("pusher-channel:subscribed-changed", () => other.unsubscribe(), { once: true });
+      channel.succeed();
+      expect(other).toMatchObject({ connectionState: "initialized", subscribed: false });
+    });
+
+    it("wins over the subscribe() that dropped the previous request", async () => {
+      const { client, channel } = await open();
+      channel.succeed();
+      core.addEventListener("pusher-channel:subscribed-changed", () => {
+        core.subscribe({ ...options, channel: "fallback" });
+      }, { once: true });
+      core.subscribe({ ...options, channel: "invoices" });
+      await flush();
+      expect([...client.channels.keys()]).toEqual(["fallback"]);
+    });
+
+    it("is obeyed when it drops a request while that request connects", async () => {
+      const { client } = await open();
+      client.connection.go("disconnected");
+      const late = new PusherChannelCore();
+      core.addEventListener("pusher-channel:connection-state-changed", () => late.unsubscribe(), { once: true });
+      late.subscribe({ ...options, channel: "invoices" });
+      await flush();
+      expect(client.channels.has("invoices")).toBe(false);
+      expect(late.connectionState).toBe("initialized");
+    });
   });
 
   describe("lifecycle", () => {
@@ -152,6 +319,39 @@ describe("PusherChannelCore", () => {
       expect(late.subscribed).toBe(true);
       expect(late.me).toEqual(me);
       expect(late.members).toEqual([me]);
+    });
+
+    // pusher-js keeps `user_id` as the authorization response typed it, but
+    // the ids it lists are object keys.
+    it("gives `me` the string id that `members` uses", async () => {
+      const { channel } = await open({ channel: "presence-x" });
+      channel.succeed({ me: { id: 1, info: {} }, each: (callback) => callback({ id: "1", info: {} }) });
+      expect(core.me).toEqual({ id: "1", info: {} });
+      expect(core.members).toEqual([core.me]);
+    });
+
+    it("only updates the filter of a failed request that another holder restored", async () => {
+      const { client, channel } = await open({ channel: "private-x", events: ["A"] });
+      channel.emit("pusher:subscription_error", { error: "nope" });
+      // Joining makes pusher-js authorize the channel again, for every holder.
+      const other = new PusherChannelCore();
+      other.subscribe(options);
+      await flush();
+      channel.succeed();
+      other.unsubscribe();
+      expect(core).toMatchObject({ subscribed: true, error: null });
+
+      const acquire = vi.spyOn(client, "subscribe");
+      const events = vi.fn();
+      for (const name of ["connection-state-changed", "subscribed-changed", "message", "error"]) {
+        core.addEventListener(`pusher-channel:${name}`, events);
+      }
+      core.subscribe({ ...options, events: ["A", "B"] });
+      await flush();
+      expect(events).not.toHaveBeenCalled();
+      expect(acquire).not.toHaveBeenCalled();
+      channel.emit("B", 1);
+      expect(core.message).toEqual({ event: "B", data: 1 });
     });
 
     it("clears everything and unbinds every listener on unsubscribe", async () => {
@@ -271,6 +471,24 @@ describe("PusherChannelCore", () => {
       await flush();
       expect(FakePusher.instances).toHaveLength(1);
       expect(core.error).toBeNull();
+    });
+
+    it("reports a loader that yields no constructor as unavailable", async () => {
+      setConfig({ loadPusher: async () => ({}) as never });
+      core.subscribe(options);
+      await flush();
+      expect(core.error?.code).toBe("PUSHER_CHANNEL_CLIENT_UNAVAILABLE");
+    });
+
+    // pusher-js emits `error` twice for a close that carries an action.
+    it("reports one close once", async () => {
+      const { client } = await open();
+      const errors = vi.fn();
+      core.addEventListener("pusher-channel:error", errors);
+      const data = { code: 4200, message: "bye" };
+      client.connection.emit("error", { type: "PusherError", data });
+      client.connection.emit("error", { type: "WebSocketError", error: { type: "PusherError", data } });
+      expect(errors).toHaveBeenCalledOnce();
     });
 
     it("ignores a load failure of a superseded request", async () => {

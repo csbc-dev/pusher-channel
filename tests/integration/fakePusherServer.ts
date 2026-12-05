@@ -8,10 +8,15 @@ import type { WebSocket } from "ws";
 export const APP_KEY = "test-key";
 const APP_SECRET = "test-secret";
 
+interface Member {
+  user_id: string | number;
+  user_info: unknown;
+}
+
 interface Connection {
   socketId: string;
   socket: WebSocket;
-  channels: Map<string, { user_id: string; user_info: unknown } | null>;
+  channels: Map<string, Member | null>;
 }
 
 /**
@@ -32,10 +37,18 @@ export class FakePusherServer {
   onAuth: ((channel: string) => Promise<{ status: number; body: string; location?: string } | null>) | null = null;
   /** When set, subscriptions are rejected with this, as Reverb 1.14 does over its channel quota. */
   subscriptionError: { type: string; error: string; status: number } | null = null;
+  /** The user that `/broadcasting/auth` signs into presence channels. */
+  presenceMember: Member = { user_id: "u1", user_info: { name: "Me" } };
+  /**
+   * When set, presence successes wait for `releasePresence()`, as Reverb's can
+   * with horizontal scaling. The subscription counts at once, as it does there.
+   */
+  holdPresence = false;
 
   private _http!: Server;
   private _wss!: WebSocketServer;
   private _nextSocket = 1;
+  private readonly _held: (() => void)[] = [];
 
   get port(): number { return (this._http.address() as AddressInfo).port; }
   get authEndpoint(): string { return `http://127.0.0.1:${this.port}/broadcasting/auth`; }
@@ -57,7 +70,7 @@ export class FakePusherServer {
         }
         const socketId = body.get("socket_id")!;
         const channelData = channel.startsWith("presence-")
-          ? JSON.stringify({ user_id: "u1", user_info: { name: "Me" } })
+          ? JSON.stringify(this.presenceMember)
           : undefined;
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
           auth: `${APP_KEY}:${this._sign(socketId, channel, channelData)}`,
@@ -90,6 +103,11 @@ export class FakePusherServer {
 
   subscribers(channel: string): number {
     return [...this.connections].filter((connection) => connection.channels.has(channel)).length;
+  }
+
+  /** Send the presence successes held so far, in order. */
+  releasePresence(): void {
+    for (const send of this._held.splice(0)) send();
   }
 
   private _sign(socketId: string, channel: string, channelData?: string): string {
@@ -149,7 +167,9 @@ export class FakePusherServer {
       const payload = member
         ? { presence: { ids: [member.user_id], hash: { [member.user_id]: member.user_info }, count: 1 } }
         : {};
-      this._send(from, "pusher_internal:subscription_succeeded", payload, channel);
+      const succeed = () => this._send(from, "pusher_internal:subscription_succeeded", payload, channel);
+      if (this.holdPresence && channel.startsWith("presence-")) this._held.push(succeed);
+      else succeed();
     } else if (event.startsWith("client-")) {
       for (const other of this.connections) {
         if (other !== from && other.channels.has(frame.channel)) {
