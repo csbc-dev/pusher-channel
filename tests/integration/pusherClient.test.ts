@@ -221,6 +221,26 @@ describe("PusherChannelCore with the real pusher-js", () => {
     expect(core.error).toBeNull();
   });
 
+  it("exposes the socket id that the server assigned and signs for, and the new one after a reconnect", async () => {
+    const core = await subscribed("private-orders.1");
+    const holder = await subscribed("orders");
+    const [first] = server.connections;
+    expect(core.socketId).toBe(first.socketId);
+    expect(holder.socketId).toBe(first.socketId);
+    expect(server.authRequests[0].body.get("socket_id")).toBe(first.socketId);
+
+    const seen: unknown[] = [];
+    core.addEventListener("pusher-channel:socket-id-changed", (e) => seen.push((e as CustomEvent).detail));
+    server.dropAll();
+    await vi.waitFor(() => expect(seen).toHaveLength(2), WAIT);
+    const [second] = server.connections;
+    expect(second.socketId).not.toBe(first.socketId);
+    expect(seen).toEqual([null, second.socketId]);
+    expect(holder.socketId).toBe(second.socketId);
+    await vi.waitFor(() => expect(core.subscribed).toBe(true), WAIT);
+    expect(server.authRequests[1].body.get("socket_id")).toBe(second.socketId);
+  });
+
   it("does not resubscribe a channel that was abandoned while authorization was pending", async () => {
     const keeper = await subscribed("orders");
     let answer!: (value: { status: number; body: string }) => void;

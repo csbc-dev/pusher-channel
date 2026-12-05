@@ -160,6 +160,11 @@ export interface PusherSubscriptionOptions extends PusherConnectionOptions {
 
 export interface PusherChannelValues {
   connectionState: PusherConnectionState;
+  /**
+   * Id of the socket that holds the subscription, while it is connected;
+   * otherwise `null`. Laravel's `toOthers()` reads it from `X-Socket-ID`.
+   */
+  socketId: string | null;
   subscribed: boolean;
   message: ChannelMessage | null;
   members: ChannelMember[];

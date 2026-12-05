@@ -26,6 +26,7 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
 
   private readonly _target: EventTarget;
   private _connectionState: PusherConnectionState = "initialized";
+  private _socketId: string | null = null;
   private _subscribed = false;
   private _message: ChannelMessage | null = null;
   private _members: ChannelMember[] = [];
@@ -52,6 +53,7 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
   }
 
   get connectionState(): PusherConnectionState { return this._connectionState; }
+  get socketId(): string | null { return this._socketId; }
   get subscribed(): boolean { return this._subscribed; }
   get message(): ChannelMessage | null { return this._message; }
   get members(): ChannelMember[] { return this._members; }
@@ -154,6 +156,7 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
       () => this._setMe(null),
       () => { if (this._message !== null) this._setMessage(null); },
       () => this._setError(error),
+      () => this._setSocketId(null),
       () => this._setConnectionState("initialized"),
     );
   }
@@ -191,6 +194,11 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     const update = (...steps: (() => void)[]): void => {
       this._update(generation, ...steps);
     };
+    // pusher-js keeps the id of a closed socket, so the state decides (SPEC 5.6).
+    // It sets the new id before it reports `connected`.
+    const syncSocketId = (): void => this._setSocketId(
+      client.connection.state === "connected" ? client.connection.socket_id ?? null : null,
+    );
 
     const syncMembers = (): void => update(() => {
       const members: ChannelMember[] = [];
@@ -229,6 +237,8 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
         () => this._setMembers([]),
         () => this._setMe(null),
       ]),
+      // Before the state, so a listener of `connected` reads the new id.
+      syncSocketId,
       () => this._setConnectionState(current as PusherConnectionState),
     );
     const onConnectionError = (raw: unknown): void => {
@@ -253,6 +263,7 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     };
 
     update(
+      syncSocketId,
       () => this._setConnectionState(client.connection.state as PusherConnectionState),
       // Joining a channel another element already holds emits no success event.
       () => { if (channel.subscribed) onSubscribed(); },
@@ -269,6 +280,12 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
     if (this._connectionState === value) return;
     this._connectionState = value;
     this._emit("connection-state-changed", value);
+  }
+
+  private _setSocketId(value: string | null): void {
+    if (this._socketId === value) return;
+    this._socketId = value;
+    this._emit("socket-id-changed", value);
   }
 
   private _setSubscribed(value: boolean): void {

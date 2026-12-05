@@ -50,10 +50,12 @@ describe("<pusher-channel>", () => {
     channel.succeed();
     channel.emit("E", 1);
     expect(element).toMatchObject({
-      connectionState: "connecting", subscribed: true, message: { event: "E", data: 1 },
+      connectionState: "connecting", socketId: null, subscribed: true, message: { event: "E", data: 1 },
       members: [], me: null, error: null,
     });
     expect(bubbled).toHaveBeenCalledOnce();
+    FakePusher.last.connection.go("connected");
+    expect(element.socketId).toBe("1.1");
   });
 
   it("passes every input to the client", async () => {

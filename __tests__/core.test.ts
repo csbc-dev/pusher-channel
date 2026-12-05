@@ -36,7 +36,8 @@ describe("PusherChannelCore", () => {
     const seen: Record<string, unknown> = {};
     const unbind = bind(core, (name, value) => { seen[name] = value; });
     expect(seen).toEqual({
-      connectionState: "initialized", subscribed: false, message: null, members: [], me: null, error: null,
+      connectionState: "initialized", socketId: null, subscribed: false, message: null, members: [], me: null,
+      error: null,
     });
     const { channel } = await open();
     channel.succeed();
@@ -361,9 +362,11 @@ describe("PusherChannelCore", () => {
       channel.succeed({ me, each: (callback) => callback(me) });
       channel.emit("A", 1);
 
+      client.connection.go("connected");
       core.unsubscribe();
       expect(core).toMatchObject({
-        connectionState: "initialized", subscribed: false, message: null, members: [], me: null, error: null,
+        connectionState: "initialized", socketId: null, subscribed: false, message: null, members: [], me: null,
+        error: null,
       });
       expect(channel.size).toBe(0);
       expect(client.connection.size).toBe(idle - 2);
@@ -454,7 +457,108 @@ describe("PusherChannelCore", () => {
       client.connection.go("connected");
       channel.succeed({ me, each: (callback) => callback(me) });
       client.connection.go("connecting");
-      expect(core).toMatchObject({ connectionState: "connecting", subscribed: false, members: [], me: null });
+      expect(core).toMatchObject({
+        connectionState: "connecting", socketId: null, subscribed: false, members: [], me: null,
+      });
+    });
+  });
+
+  describe("socketId", () => {
+    function changes(target: EventTarget): unknown[] {
+      const seen: unknown[] = [];
+      target.addEventListener("pusher-channel:socket-id-changed", (e) => seen.push((e as CustomEvent).detail));
+      return seen;
+    }
+
+    it("is the id of the connected socket, and null before and after", async () => {
+      const seen = changes(core);
+      const { client } = await open();
+      expect(core.socketId).toBeNull();
+
+      client.connection.go("connected");
+      expect(core.socketId).toBe("1.1");
+      client.connection.go("unavailable");
+      expect(core.socketId).toBeNull();
+      expect(seen).toEqual(["1.1", null]);
+    });
+
+    // pusher-js keeps the id of the closed socket until the next one connects.
+    it("does not report the id that pusher-js keeps after the socket closed", async () => {
+      const { client } = await open();
+      client.connection.go("connected");
+      for (const state of ["connecting", "unavailable", "failed", "disconnected"]) {
+        client.connection.go(state);
+        expect(client.connection.socket_id).toBe("1.1");
+        expect(core.socketId).toBeNull();
+      }
+    });
+
+    it("takes the id of the new socket after a reconnect", async () => {
+      const seen = changes(core);
+      const { client } = await open();
+      client.connection.go("connected");
+      client.connection.go("connecting");
+      client.connection.socket_id = "1.2";
+      client.connection.go("connected");
+      expect(core.socketId).toBe("1.2");
+      expect(seen).toEqual(["1.1", null, "1.2"]);
+    });
+
+    it("holds the new id when `connectionState` reports `connected`", async () => {
+      const { client } = await open();
+      let read: string | null | undefined;
+      core.addEventListener("pusher-channel:connection-state-changed", () => { read = core.socketId; });
+      client.connection.go("connected");
+      expect(read).toBe("1.1");
+    });
+
+    it("is the same for every holder of the socket, also one that joins it connected", async () => {
+      const { client } = await open();
+      client.connection.go("connected");
+      const other = new PusherChannelCore();
+      const seen = changes(other);
+      other.subscribe({ ...options, channel: "other" });
+      await flush();
+      expect(other.socketId).toBe("1.1");
+      expect(seen).toEqual(["1.1"]);
+    });
+
+    it("is null while idle, also when the socket stays open for another holder", async () => {
+      const { client } = await open();
+      client.connection.go("connected");
+      const other = new PusherChannelCore();
+      other.subscribe({ ...options, channel: "other" });
+      await flush();
+      const seen = changes(core);
+      core.unsubscribe();
+      expect(core.socketId).toBeNull();
+      expect(other.socketId).toBe("1.1");
+      expect(seen).toEqual([null]);
+    });
+
+    // The structural type leaves the field optional; never `undefined` on the surface.
+    it("is null for a client that reports `connected` without an id", async () => {
+      const { client } = await open();
+      delete (client.connection as { socket_id?: string }).socket_id;
+      client.connection.go("connected");
+      expect(core.socketId).toBeNull();
+    });
+
+    it("stays while a refused subscription keeps its socket", async () => {
+      const { client, channel } = await open({ channel: "private-x" });
+      client.connection.go("connected");
+      channel.emit("pusher:subscription_error", { error: "nope" });
+      expect(core.error).not.toBeNull();
+      expect(core.socketId).toBe("1.1");
+    });
+
+    it("is not reported for the socket of a superseded request", async () => {
+      const { client } = await open();
+      core.subscribe({ ...options, appKey: uniqueKey() });
+      const seen = changes(core);
+      client.connection.go("connected");
+      expect(core.socketId).toBeNull();
+      expect(seen).toEqual([]);
     });
   });
 

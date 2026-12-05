@@ -87,6 +87,7 @@ A rejected token appears as `error.status === 419`. That response sets no new co
 | Property | Event | Value |
 |---|---|---|
 | `connectionState` | `pusher-channel:connection-state-changed` | `initialized`, `connecting`, `connected`, `unavailable`, `failed`, `disconnected` |
+| `socketId` | `pusher-channel:socket-id-changed` | Id of the socket while it is `connected`, else `null`. See [Leaving out the sender](#leaving-out-the-sender) |
 | `subscribed` | `pusher-channel:subscribed-changed` | `boolean` |
 | `message` | `pusher-channel:message` | `{ event, data }`, or `null` when cleared |
 | `members` | `pusher-channel:members-changed` | `{ id, info }[]` (presence channels) |
@@ -99,6 +100,25 @@ Commands: `subscribe()`, `unsubscribe()`, `send(event, data)`.
 
 - **`message` holds the latest event only.** A framework that batches renders can skip values. To process every event, listen to `pusher-channel:message`.
 - **The protocol does not replay.** Events sent while disconnected are lost. Refetch when `subscribed` becomes `true` again.
+
+### Leaving out the sender
+
+Laravel's `broadcast(new Event)->toOthers()` (`to_others()` in Laravel Rust) leaves out the connection whose id arrives in the `X-Socket-ID` request header. Echo adds that header for you; here, send `socketId` with the request that causes the broadcast:
+
+```html
+<pusher-channel channel="private-notices" … data-wcs="message: notice; socketId: socketId"></pusher-channel>
+
+<wcs-fetch url="/notices" method="POST" manual data-wcs="body: draft; trigger: post">
+  <wcs-fetch-header name="X-Socket-ID" data-wcs="value: socketId"></wcs-fetch-header>
+</wcs-fetch>
+```
+
+```js
+const { socketId } = element;
+await fetch("/notices", { method: "POST", headers: socketId ? { "X-Socket-ID": socketId } : {}, body });
+```
+
+The value is `null` until the socket connects and while it reconnects, and a reconnect gives a new id. While it is `null`, `<wcs-fetch-header>` sends no header, and the broadcast reaches every tab, the sender's included. Elements that share a socket report the same id. The socket id is not a secret: the server hands it to the browser, and a private subscription still needs the server's signature.
 
 ## Errors
 
