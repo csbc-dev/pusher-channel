@@ -138,6 +138,7 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   // --- outputs --------------------------------------------------------------
 
   get connectionState(): PusherConnectionState { return this._core.connectionState; }
+  get socketId(): string | null { return this._core.socketId; }
   get subscribed(): boolean { return this._core.subscribed; }
   get message(): ChannelMessage | null { return this._core.message; }
   get members(): ChannelMember[] { return this._core.members; }

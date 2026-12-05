@@ -11,6 +11,7 @@ function freezeDeclaration(declaration: Required<IWcBindable>): IWcBindable {
 
 const properties = [
   { name: "connectionState", event: "pusher-channel:connection-state-changed" },
+  { name: "socketId", event: "pusher-channel:socket-id-changed" },
   { name: "subscribed", event: "pusher-channel:subscribed-changed" },
   { name: "message", event: "pusher-channel:message" },
   { name: "members", event: "pusher-channel:members-changed" },

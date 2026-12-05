@@ -24,7 +24,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 3.2 `authHeaders` and `authorizer` MUST NOT have an attribute.
 
-3.3 A credential MUST NOT appear among the outputs. This includes the CSRF token, the authorization headers, the subscription signature, and a user name or password in the authorization endpoint (§7.8).
+3.3 A credential MUST NOT appear among the outputs. This includes the CSRF token, the authorization headers, the subscription signature, and a user name or password in the authorization endpoint (§7.8). The socket id (§5.6) is not a credential: the server announces it to the client in `pusher:connection_established`, a private or presence subscription still needs the server's signature over it, and Laravel asks the page to send it, as `X-Socket-ID`, so that `toOthers()` leaves the sender out.
 
 3.4 `message` MUST dispatch for every delivered event, including one equal to the previous. Other outputs SHOULD NOT dispatch when unchanged.
 
@@ -38,9 +38,9 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 4.2 Any other `subscribe(options)` MUST drop the previous subscription first.
 
-4.3 Dropping a subscription MUST reset `message`, `members`, `me` and `subscribed`, and MUST set `error` to `null` or to the error that caused the drop (such as invalid options), so that data of one channel is never visible under the next.
+4.3 Dropping a subscription MUST reset `message`, `members`, `me`, `subscribed` and `socketId`, and MUST set `error` to `null` or to the error that caused the drop (such as invalid options), so that data of one channel is never visible under the next.
 
-4.4 `subscribed` MUST become `false`, and `members` and `me` MUST be cleared, whenever the connection leaves `connected`.
+4.4 `subscribed` MUST become `false`, and `members`, `me` and `socketId` MUST be cleared, whenever the connection leaves `connected`.
 
 4.5 An asynchronous result that belongs to a superseded request MUST be ignored.
 
@@ -67,6 +67,8 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 5.4 A socket without subscriptions MUST close after a linger of 1000 ms unless a subscription is requested first.
 
 5.5 `subscribe()` MUST use its options as they are at the call, and MUST read each of them once, so that the values it checks (§4.9, §4.11) are the values it uses. Changing the object later MUST NOT affect the request or what its socket sends.
+
+5.6 `socketId` MUST be the socket id of the socket that holds the subscription while that socket is `connected`, and `null` otherwise: while idle, before the socket connects, and whenever the connection leaves `connected` (§4.4). `pusher-js` keeps the id of a closed socket, so the value MUST follow the connection state, not the client's field alone. It MUST take the id of the new socket when `pusher-js` reconnects, and MUST hold it by the time `connectionState` reports `connected`. Every subscription on one socket reports the same value.
 
 ## 6. Errors
 
