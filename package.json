@@ -70,7 +70,7 @@
     "@types/node": "^26.6.11",
     "@types/ws": "^8.18.2",
     "@vitest/coverage-v8": "^4.1.12",
-    "@wc-bindable/core": "^0.13.0",
+    "@wc-bindable/core": "^0.14.0",
     "happy-dom": "^21.0.4",
     "pusher-js": "^8.6.0",
     "typescript": "^5.9.3",
