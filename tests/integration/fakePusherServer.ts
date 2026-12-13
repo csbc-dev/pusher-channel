@@ -37,6 +37,12 @@ export class FakePusherServer {
   onAuth: ((channel: string) => Promise<{ status: number; body: string; location?: string } | null>) | null = null;
   /** When set, subscriptions are rejected with this, as Reverb 1.14 does over its channel quota. */
   subscriptionError: { type: string; error: string; status: number } | null = null;
+  /**
+   * When set, a subscription gets only this `pusher:error`, which names no
+   * channel and is no refusal of a signature. Reverb sends 4200 or 4301 for
+   * some subscriptions (SPEC 6.6), and the subscription then has no answer.
+   */
+  namelessError: { code: number; message: string } | null = null;
   /** The user that `/broadcasting/auth` signs into presence channels. */
   presenceMember: Member = { user_id: "u1", user_info: { name: "Me" } };
   /**
@@ -156,6 +162,10 @@ export class FakePusherServer {
       const guarded = /^(private|presence)-/.test(channel);
       if (guarded && auth !== `${APP_KEY}:${this._sign(from.socketId, channel, channel_data)}`) {
         this._send(from, "pusher:error", { code: 4009, message: "Connection is unauthorized" });
+        return;
+      }
+      if (this.namelessError) {
+        this._send(from, "pusher:error", this.namelessError);
         return;
       }
       if (this.subscriptionError) {

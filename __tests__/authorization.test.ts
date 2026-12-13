@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTH_TIMEOUT_MS, authorizeChannel } from "../src/core/authorizeChannel.js";
+import { ANSWER_TIMEOUT_MS } from "../src/core/connectionPool.js";
 import { PusherChannelCore } from "../src/core/PusherChannelCore.js";
 import type { PusherConnectionOptions } from "../src/types.js";
-import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
+import { FakePusher, SendingPusher, flush, uniqueKey } from "./fakePusher.js";
 
 const PARAMS = { socketId: "1.1", channelName: "private-x" };
 const PRESENCE = { socketId: "1.1", channelName: "presence-x" };
@@ -272,11 +273,17 @@ describe("authorizeChannel", () => {
 });
 
 describe("authorization inside a shared connection", () => {
+  // A signature that is passed on starts the time limit of its subscription
+  // (SPEC 6.12), which must not outlive the test.
   beforeEach(() => {
+    vi.useFakeTimers();
     FakePusher.instances = [];
     vi.stubGlobal("Pusher", FakePusher);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   async function setup() {
     let answer!: (value: { auth: string }) => void;
@@ -349,26 +356,21 @@ describe("authorization inside a shared connection", () => {
   // pusher-js would keep the channel pending for the life of the socket, and
   // ask nobody again for a pending channel (SPEC 6.9).
   it("ends the subscription when the authorizer does not answer in time, and ignores a later answer", async () => {
-    vi.useFakeTimers();
-    try {
-      const { core, client, callback, answer } = await setup();
-      vi.advanceTimersByTime(AUTH_TIMEOUT_MS);
-      await flush();
-      expect(callback).toHaveBeenCalledOnce();
-      expect(callback).toHaveBeenCalledWith(expect.any(Error), null);
-      expect(client.channels.get("private-x")!.subscriptionPending).toBe(false);
-      expect(core.error).toEqual({
-        code: "PUSHER_CHANNEL_AUTH_FAILED",
-        message: "Channel authorization failed: The authorizer did not answer in time.",
-      });
+    const { core, client, callback, answer } = await setup();
+    vi.advanceTimersByTime(AUTH_TIMEOUT_MS);
+    await flush();
+    expect(callback).toHaveBeenCalledOnce();
+    expect(callback).toHaveBeenCalledWith(expect.any(Error), null);
+    expect(client.channels.get("private-x")!.subscriptionPending).toBe(false);
+    expect(core.error).toEqual({
+      code: "PUSHER_CHANNEL_AUTH_FAILED",
+      message: "Channel authorization failed: The authorizer did not answer in time.",
+    });
 
-      answer({ auth: "sig" });
-      await flush();
-      expect(callback).toHaveBeenCalledOnce();
-      expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED");
-    } finally {
-      vi.useRealTimers();
-    }
+    answer({ auth: "sig" });
+    await flush();
+    expect(callback).toHaveBeenCalledOnce();
+    expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED");
   });
 
   it("authorizes with the values it was given, even if the caller changes its object later", async () => {
@@ -403,12 +405,17 @@ describe("a signature the server refuses", () => {
   const authorizer = async () => ({ auth: "k:sig" });
   let appKey: string;
 
+  // Every subscription that is sent has a time limit (SPEC 6.12).
   beforeEach(() => {
+    vi.useFakeTimers();
     FakePusher.instances = [];
     vi.stubGlobal("Pusher", FakePusher);
     appKey = uniqueKey();
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   function request(channel: string) {
     return { appKey, host: "h", channel, authorizer };
@@ -594,5 +601,300 @@ describe("a signature the server refuses", () => {
     client.connection.go("connected");
     client.connection.emit("error", REFUSAL);
     expect(core.error?.code).toBe("PUSHER_CHANNEL_CONNECTION_ERROR");
+  });
+});
+
+// pusher-js sets no limit on the answer to a subscription, and Reverb answers
+// some only with a `pusher:error` that names no channel (SPEC 6.12).
+describe("a subscription the server does not answer", () => {
+  const UNANSWERED = {
+    code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED",
+    message: "The server did not answer the subscription in time.",
+  };
+  const REFUSAL = { type: "PusherError", data: { code: 4009, message: "Connection is unauthorized" } };
+  const REFUSED = { code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "Connection is unauthorized", pusherCode: 4009 };
+  // A presence channel is not sent without `channel_data`.
+  const authorizer = async () => ({ auth: "k:sig", channel_data: JSON.stringify({ user_id: "1" }) });
+  let appKey: string;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakePusher.instances = [];
+    vi.stubGlobal("Pusher", SendingPusher);
+    appKey = uniqueKey();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function request(channel: string) {
+    return { appKey, host: "h", channel, authorizer };
+  }
+
+  /** Subscribe on an open socket, so that the subscription goes out. */
+  async function sent(channel: string) {
+    const core = new PusherChannelCore();
+    core.subscribe(request(channel));
+    await flush();
+    const client = FakePusher.last;
+    if (client.connection.state !== "connected") client.connection.go("connected");
+    await flush(); // the signature of a signed channel
+    return { core, client, channel: client.channels.get(channel)! };
+  }
+
+  /** pusher-js hands the answer to the channel before the connection's other listeners. */
+  function succeed(client: FakePusher, channel: string): void {
+    client.channels.get(channel)!.succeed();
+    client.connection.emit("message", { event: "pusher_internal:subscription_succeeded", channel });
+  }
+
+  it("takes a signed one as rejected after the limit, which an equal subscribe() retries", async () => {
+    const { core, client, channel } = await sent("private-x");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    expect(core.error).toBeNull();
+    expect(channel.subscriptionPending).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(core).toMatchObject({ subscribed: false, error: UNANSWERED });
+    expect(channel.subscriptionPending).toBe(false);
+
+    core.subscribe(request("private-x"));
+    expect(core.error).toBeNull();
+    await flush();
+    expect(client.channels.get("private-x")!.subscriptionPending).toBe(true); // sent again
+
+    // The retry has a limit of its own.
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    expect(core.error).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(core.error).toEqual(UNANSWERED);
+  });
+
+  it("limits an unsigned one from the moment the socket opens and it is sent", async () => {
+    const core = new PusherChannelCore();
+    core.subscribe(request("orders"));
+    await flush();
+    const client = FakePusher.last;
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS); // still connecting: nothing was sent
+    expect(core.error).toBeNull();
+
+    client.connection.go("connected");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    expect(core.error).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(core).toMatchObject({ subscribed: false, error: UNANSWERED });
+
+    core.subscribe(request("orders"));
+    await flush();
+    expect(client.channels.get("orders")!.subscriptionPending).toBe(true); // sent again
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(core.error).toEqual(UNANSWERED);
+  });
+
+  it("limits an unsigned one that is sent on an open socket", async () => {
+    await sent("news");
+    const { core } = await sent("orders");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(core.error).toEqual(UNANSWERED);
+  });
+
+  // Joining a pending channel sends nothing, so the answer is no nearer.
+  it("does not extend the limit for a holder that joins", async () => {
+    const first = await sent("orders");
+    vi.advanceTimersByTime(10_000);
+    const second = await sent("orders");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 10_000);
+    expect(first.core.error).toEqual(UNANSWERED);
+    expect(second.core.error).toEqual(UNANSWERED);
+  });
+
+  // For a pending channel pusher-js only cancels and reinstates. Before the
+  // limit this sent nothing for the life of the socket.
+  it.each(["orders", "private-x"])(
+    "does not extend the limit of `%s` for an unsubscribe() and subscribe(), and sends it again after it",
+    async (name) => {
+      const keeper = await sent("news");
+      succeed(keeper.client, "news");
+      const { core, client, channel } = await sent(name);
+      vi.advanceTimersByTime(10_000);
+      core.unsubscribe();
+      expect(channel.subscriptionPending).toBe(true);
+      core.subscribe(request(name));
+      await flush();
+      expect(core.error).toBeNull();
+
+      vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 10_000);
+      expect(core.error).toEqual(UNANSWERED);
+      core.subscribe(request(name));
+      await flush();
+      expect(client.channels.get(name)!.subscriptionPending).toBe(true);
+      succeed(client, name);
+      expect(core).toMatchObject({ subscribed: true, error: null });
+    },
+  );
+
+  it("ends a subscription that was cancelled meanwhile, so that a later holder sends it again", async () => {
+    const keeper = await sent("news");
+    succeed(keeper.client, "news");
+    const { core, client, channel } = await sent("orders");
+    core.unsubscribe(); // pending, so pusher-js only cancels it
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(channel.subscriptionPending).toBe(false);
+
+    const late = await sent("orders");
+    expect(client.channels.get("orders")!.subscriptionPending).toBe(true);
+    succeed(client, "orders");
+    expect(late.core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it.each([
+    ["a success", (client: FakePusher) => succeed(client, "private-x"), { subscribed: true, error: null }],
+    ["a rejection", (client: FakePusher) => {
+      client.channels.get("private-x")!.emit("pusher:subscription_error", { error: "Over quota" });
+      client.connection.emit("message", { event: "pusher:subscription_error", channel: "private-x" });
+    }, { subscribed: false, error: { code: "PUSHER_CHANNEL_SUBSCRIBE_FAILED", message: "Over quota" } }],
+    ["a refusal taken for it", (client: FakePusher) => client.connection.emit("error", REFUSAL),
+      { subscribed: false, error: REFUSED }],
+  ])("ends the limit with %s", async (_, answer, outcome) => {
+    const { core, client } = await sent("private-x");
+    expect(vi.getTimerCount()).toBe(1);
+    answer(client);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(core).toMatchObject(outcome);
+  });
+
+  // Reverb sends these for some subscriptions, but also for client events.
+  it.each([4200, 4301])("does not take a `pusher:error` %i for an answer", async (code) => {
+    const { core, client, channel } = await sent("private-x");
+    client.connection.emit("error", { type: "PusherError", data: { code, message: "Invalid message format" } });
+    expect(core.error).toEqual({
+      code: "PUSHER_CHANNEL_CONNECTION_ERROR", message: "Invalid message format", pusherCode: code,
+    });
+    expect(channel.subscriptionPending).toBe(true);
+
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(core.error).toEqual(UNANSWERED);
+    expect(channel.subscriptionPending).toBe(false);
+  });
+
+  it("is not taken for a later refusal", async () => {
+    const x = await sent("private-x");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    const y = await sent("private-y");
+    vi.advanceTimersByTime(1);
+    expect(x.core.error).toEqual(UNANSWERED);
+
+    x.client.connection.emit("error", REFUSAL);
+    expect(x.core.error).toEqual(UNANSWERED);
+    expect(y.core.error).toEqual(REFUSED);
+  });
+
+  it("counts the limit from the last time the channel was sent, and then leaves the line with all of them", async () => {
+    const { core, client } = await sent("private-x");
+    vi.advanceTimersByTime(10_000);
+    // A second subscription of the channel is sent, as an older channel object
+    // can still do.
+    client.options.channelAuthorization.customHandler({ socketId: "1.1", channelName: "private-x" }, () => {});
+    await flush();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    expect(core.error).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(core.error).toEqual(UNANSWERED);
+
+    client.connection.emit("error", REFUSAL); // nobody waits for it
+    expect(core.error?.code).toBe("PUSHER_CHANNEL_CONNECTION_ERROR");
+  });
+
+  // The limit is for the server's answer. The signature has its own (SPEC 6.9).
+  it("starts no limit for a signed one before its signature is passed on", async () => {
+    const core = new PusherChannelCore();
+    core.subscribe({ ...request("private-x"), authorizer: () => new Promise(() => {}) });
+    await flush();
+    FakePusher.last.connection.go("connected");
+    await flush();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(AUTH_TIMEOUT_MS);
+    await flush();
+    expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("becomes subscribed when the server accepts it after all, and passes nothing on", async () => {
+    const x = await sent("presence-x");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    const y = await sent("private-y");
+    vi.advanceTimersByTime(1);
+    expect(x.core.error).toEqual(UNANSWERED);
+
+    succeed(x.client, "presence-x");
+    expect(x.core).toMatchObject({ subscribed: true, error: null });
+    expect(y.core.error).toBeNull();
+    // Nor is it failed again by anything left over.
+    vi.advanceTimersByTime(1);
+    expect(x.core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it("keeps a channel that nobody holds until its answer, so that pusher-js can unsubscribe it", async () => {
+    const keeper = await sent("news");
+    succeed(keeper.client, "news");
+    const { core, client } = await sent("presence-x");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    core.unsubscribe();
+    expect(client.channel("presence-x")).toBeDefined();
+
+    succeed(client, "presence-x"); // the server had accepted it
+    expect(client.channel("presence-x")).toBeUndefined();
+    expect(keeper.core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it("does not keep such a channel past its socket", async () => {
+    const keeper = await sent("news");
+    succeed(keeper.client, "news");
+    const { core, client } = await sent("presence-x");
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    core.unsubscribe();
+    client.connection.go("connecting"); // no answer comes on a new socket
+    expect(client.channel("presence-x")).toBeUndefined();
+  });
+
+  it("ends every limit with the socket, and starts them again on the next", async () => {
+    const x = await sent("private-x");
+    const orders = await sent("orders");
+    expect(vi.getTimerCount()).toBe(2);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);
+    x.client.connection.go("connecting");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(x.core.error).toBeNull();
+    expect(orders.core.error).toBeNull();
+
+    x.client.connection.go("connected"); // pusher-js sends its table again
+    await flush();
+    expect(vi.getTimerCount()).toBe(2);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(x.core.error).toEqual(UNANSWERED);
+    expect(orders.core.error).toEqual(UNANSWERED);
+  });
+
+  // Every answer ends the limit. Should one be missed, a subscription that is
+  // no longer pending must be left alone.
+  it("leaves alone a channel that is no longer pending when the limit ends", async () => {
+    const { core, channel } = await sent("orders");
+    channel.succeed(); // without the frame the pool listens for
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it("leaves alone a channel that pusher-js has dropped when the limit ends", async () => {
+    const keeper = await sent("news");
+    succeed(keeper.client, "news");
+    const { core, client, channel } = await sent("orders");
+    channel.succeed();
+    core.unsubscribe(); // subscribed, so pusher-js drops it at once
+    expect(client.channel("orders")).toBeUndefined();
+    expect(() => vi.advanceTimersByTime(ANSWER_TIMEOUT_MS)).not.toThrow();
+    expect(keeper.core).toMatchObject({ subscribed: true, error: null });
   });
 });

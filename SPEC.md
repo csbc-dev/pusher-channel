@@ -70,7 +70,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 5.2 Requests with the same connection identity MUST share one socket; requests for the same channel on it MUST share one subscription. The protocol does not send a client event back to its socket, so holders that share the sender's socket, such as other elements of the same page, do not receive it.
 
-5.3 A channel MUST be unsubscribed when its last holder leaves, and MUST NOT be resubscribed by a later reconnect. `pusher-js` does not guarantee this for a subscription cancelled while pending. The same holds for a subscription taken as rejected (§6.6) that the server accepts after all.
+5.3 A channel MUST be unsubscribed when its last holder leaves, and MUST NOT be resubscribed by a later reconnect. `pusher-js` does not guarantee this for a subscription cancelled while pending. The same holds for a subscription taken as rejected (§6.6, §6.12) that the server accepts after all.
 
 5.4 A socket without subscriptions MUST close after a linger of 1000 ms unless a subscription is requested first.
 
@@ -84,7 +84,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 6.2 `send()` MUST throw when the event name does not start with `client-`, when the channel is not subscribed, or when it is neither private nor presence. Otherwise it returns whether the frame was handed to the socket: the protocol has no delivery receipt, and `false` is not an error. A `data` that cannot be serialized as JSON makes `pusher-js` throw, and `send()` passes that on.
 
-6.3 A request has failed when the client could not be loaded, the subscription was rejected (by `pusher-js`, by the authorization endpoint or the `authorizer`, or by the server, §6.6), or the connection reached `disconnected` or `failed` while the subscription was held. An equal `subscribe()` MUST then retry it. A request whose subscription then succeeds is no longer failed, even when a reconnect or another holder caused the retry.
+6.3 A request has failed when the client could not be loaded, the subscription was rejected (by `pusher-js`, by the authorization endpoint or the `authorizer`, or by the server, §6.6) or had no answer in time (§6.12), or the connection reached `disconnected` or `failed` while the subscription was held. An equal `subscribe()` MUST then retry it. A request whose subscription then succeeds is no longer failed, even when a reconnect or another holder caused the retry.
 
 6.4 `error` MUST become `null` when the subscription succeeds. A connection error that leaves the socket open MUST stay until then, until another error replaces it, or until the subscription is dropped. An equal `subscribe()` on a request that has not failed does not clear it (§4.1).
 
@@ -92,7 +92,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 
 6.6 The server rejects a subscription with a `pusher:subscription_error` that names the channel, or with a `pusher:error` that names none. Reverb does the latter, with code 4009, for a signature it does not accept, and keeps the socket open. Reverb answers the subscriptions of a socket in the order it receives them, except that with horizontal scaling it may send the success of a presence channel late. Therefore:
 
-- A `pusher:error` with code 4009 MUST be taken as the rejection of the oldest signed subscription on that socket that has no answer yet, and MUST NOT then be reported as a connection error. With none waiting, it is a connection error. `pusher-js` reports a close with code 4009 in the same form before it reports the close as a connection error, so such a close MAY be taken the same way. A `pusher:error` with another code is a connection error and does not count as an answer. Reverb sends 4200 or 4301 for some subscriptions, but also for client events.
+- A `pusher:error` with code 4009 MUST be taken as the rejection of the oldest signed subscription on that socket that has no answer yet, and MUST NOT then be reported as a connection error. With none waiting, it is a connection error. `pusher-js` reports a close with code 4009 in the same form before it reports the close as a connection error, so such a close MAY be taken the same way. A `pusher:error` with another code is a connection error and does not count as an answer. Reverb sends 4200 or 4301 for some subscriptions, but also for client events. A subscription that gets no other answer ends by §6.12.
 - An answer that names a channel MUST be taken as the answer to the subscription of that channel that waits for one, if there is one. Otherwise, if a rejection was taken for a subscription of that channel, the rejection was another's: it MUST pass to the oldest signed subscription still without an answer, and MUST be dropped if there is none.
 - An authorization that completes when its channel is no longer pending MUST be discarded, whatever its outcome. `pusher-js` acts on it without checking: it sends the subscription even for a channel that is subscribed, or that it has dropped and the server would then hold for nobody (§5.3), and it reports a failure even for a subscribed channel. This happens when the late success of a subscription taken as rejected arrives while the channel is authorized again.
 
@@ -103,7 +103,7 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 | `PUSHER_CHANNEL_INVALID_OPTIONS` | Options that §4.9, §4.11 or §4.14 refuse |
 | `PUSHER_CHANNEL_CLIENT_UNAVAILABLE` | `pusher-js` could not be loaded |
 | `PUSHER_CHANNEL_AUTH_FAILED` | An authorization that failed (§6.5, §6.8, §6.9, §7.8). `status` holds the HTTP status if a response arrived |
-| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | A subscription that `pusher-js` or the server rejected (§6.6). A signature the server refused has `pusherCode` 4009 |
+| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | A subscription that `pusher-js` or the server rejected (§6.6), or that the server did not answer in time (§6.12). A signature the server refused has `pusherCode` 4009 |
 | `PUSHER_CHANNEL_CONNECTION_ERROR` | An error of the socket or the server that is not the rejection of a subscription (§6.6), with `pusherCode` if one was given |
 
 6.8 An authorization request that fails, a response whose status is not 2xx or whose body is not JSON, and an answer without an `auth` string MUST be reported as `PUSHER_CHANNEL_AUTH_FAILED`. An `authorizer` that throws or rejects counts as a request that fails, and its answer is checked like the body of a response.
@@ -113,6 +113,12 @@ A declarative subscription to one channel of a server that speaks the Pusher Cha
 6.10 While the connection is `unavailable`, `pusher-js` keeps trying to connect by itself. The state alone MUST NOT set `error`; `connectionState` reports it.
 
 6.11 The component sets no time limit on loading `pusher-js`; the loader does, which is the browser or the configured `loadPusher`. While the load lasts, no error is reported, and `unsubscribe()` followed by `subscribe()` MUST ask the loader again.
+
+6.12 A subscription that was sent and has no answer after 15 000 ms MUST be taken as rejected and reported as `PUSHER_CHANNEL_SUBSCRIBE_FAILED`. An answer is one that names the channel, or a `pusher:error` 4009 taken for the subscription (§6.6); a `pusher:error` with another code is none. Without the limit `pusher-js` keeps the channel pending for the life of the socket, as in §6.9, and after a 4200 or a 4301 no answer will come. The limit is longer than the 10 seconds by which Reverb can delay the success of a presence channel. It counts from the moment the subscription is sent: a holder that joins while the answer is awaited, and an `unsubscribe()` followed by `subscribe()`, send nothing and MUST NOT extend it. It applies also while no holder is left, so that a later request sends the subscription again. From then on:
+
+- The subscription MUST NOT be taken for a later `pusher:error` 4009 (§6.6).
+- If the server accepts it after all, it MUST become subscribed for its holders, and without holders it MUST be unsubscribed (§5.3). Nothing passes to another subscription, as a rejection of §6.6 would.
+- A new socket ends the limit of every subscription sent on the old one.
 
 ## 7. Security
 

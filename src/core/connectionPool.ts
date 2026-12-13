@@ -18,6 +18,16 @@ import type {
  */
 export const LINGER_MS = 1_000;
 
+/**
+ * How long a subscription that was sent may wait for its answer (SPEC 6.12).
+ * Longer than the 10 seconds by which Reverb, with horizontal scaling, can
+ * delay the success of a presence channel.
+ */
+export const ANSWER_TIMEOUT_MS = 15_000;
+
+/** Channels that pusher-js authorizes before it sends them. */
+const SIGNED = /^(?:private|presence)-/;
+
 type AuthorizationCallback = (
   error: Error | null,
   data: ChannelAuthorizationResult | null,
@@ -93,6 +103,19 @@ class SharedConnection {
   /** Connection errors taken as a rejection, which the holders do not report. */
   private readonly _rejections = new WeakSet<object>();
   /**
+   * The time limit of each subscription that was sent and has no answer yet.
+   * pusher-js has none: a channel whose answer never comes stays pending for
+   * the life of the socket, and Reverb answers some subscriptions only with a
+   * `pusher:error` that the 4009 rule cannot take as an answer (SPEC 6.12).
+   */
+  private readonly _deadlines = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Channels whose subscription ran out of time. The server may accept it
+   * after all, so such a channel is kept like one taken as refused. Unlike
+   * `_rejected`, nothing passes on from here. See `_sweep()`.
+   */
+  private readonly _expired = new Set<string>();
+  /**
    * Channels nobody holds that `pusher-js` has not dropped yet. Its
    * `unsubscribe()` only *cancels* a pending subscription and leaves the
    * channel in its table; if authorization then fails, or the socket drops,
@@ -121,7 +144,14 @@ class SharedConnection {
       // Nothing sent on the old socket gets an answer on the next.
       this._awaiting = [];
       this._rejected.clear();
+      for (const name of [...this._deadlines.keys()]) this._settle(name);
+      this._expired.clear();
       this._sweep();
+    });
+    // pusher-js sends its table when the socket connects, from a listener that
+    // it bound first. An unsigned subscription passes no hook of ours on its way.
+    this.client.connection.bind("connected", () => {
+      for (const name of this._refs.keys()) this._sentUnsigned(name);
     });
     // pusher-js emits a `pusher:error` as `error` before `message`, and this
     // listener comes before those of the holders.
@@ -153,6 +183,7 @@ class SharedConnection {
     const channel = this.client.subscribe(name);
     this._abandoned.delete(name);
     this._refs.set(name, (this._refs.get(name) ?? 0) + 1);
+    this._sentUnsigned(name);
     const leave = this._join(channel, listener);
     if (this.client.connection.state === "disconnected") this.client.connect();
     return {
@@ -220,6 +251,10 @@ class SharedConnection {
    * channel was another's (SPEC 6.6).
    */
   private _answered(name: string): void {
+    this._settle(name);
+    // A channel that ran out of time and that nobody holds was kept for this
+    // answer. See `_sweep()`.
+    if (this._expired.delete(name)) this._sweep();
     const index = this._awaiting.indexOf(name);
     if (index >= 0) {
       // A rejection taken for an earlier subscription of the channel stays.
@@ -240,6 +275,7 @@ class SharedConnection {
   private _rejectOldest(rejection: PusherChannelError): boolean {
     const name = this._awaiting.shift();
     if (name === undefined) return false;
+    this._settle(name);
     this._rejected.set(name, rejection);
     if (this._refs.has(name)) this._failures.set(name, rejection);
     // pusher-js does not see this rejection, so it is handled like one by name,
@@ -254,6 +290,50 @@ class SharedConnection {
     return true;
   }
 
+  /**
+   * An unsigned channel goes out as soon as pusher-js subscribes it, and is
+   * pending from then on. One that already has its limit keeps it: joining a
+   * pending channel, or reinstating a cancelled one, sends nothing.
+   */
+  private _sentUnsigned(name: string): void {
+    if (SIGNED.test(name) || this._deadlines.has(name)) return;
+    if (this.client.channel(name)?.subscriptionPending) this._sent(name);
+  }
+
+  /** A subscription went out. From now it has `ANSWER_TIMEOUT_MS` to be answered. */
+  private _sent(name: string): void {
+    this._settle(name);
+    this._deadlines.set(name, setTimeout(() => this._expire(name), ANSWER_TIMEOUT_MS));
+  }
+
+  /** The subscription was answered, or its socket is gone. */
+  private _settle(name: string): void {
+    clearTimeout(this._deadlines.get(name));
+    this._deadlines.delete(name);
+  }
+
+  /**
+   * No answer in time (SPEC 6.12). The subscription is handled like one that
+   * the server rejected by name, which pusher-js reports and an equal
+   * subscribe() retries, and it leaves the line for a 4009: after a 4200 or a
+   * 4301 no answer will come, and the next 4009 is another subscription's.
+   */
+  private _expire(name: string): void {
+    this._deadlines.delete(name);
+    const channel = this.client.channel(name);
+    // Every answer ends the limit, so the channel should still wait. A healthy
+    // subscription must not be failed by a limit that outlived its answer.
+    if (!channel?.subscriptionPending) return;
+    // Every time it was sent: an older channel object can send it twice.
+    this._awaiting = this._awaiting.filter((each) => each !== name);
+    this._expired.add(name);
+    channel.subscriptionPending = false;
+    channel.emit("pusher:subscription_error", {
+      type: "Timeout",
+      error: "The server did not answer the subscription in time.",
+    });
+  }
+
   private _sweep(): void {
     for (const name of [...this._abandoned]) {
       const channel = this.client.channel(name);
@@ -262,8 +342,10 @@ class SharedConnection {
       // ignores a success for a channel it has dropped. So it stays until its
       // answer, or until the connection state changes, which sweeps it before
       // pusher-js subscribes its table again. A success makes it subscribed,
-      // and then unsubscribe() tells the server.
-      if (channel && !channel.subscriptionPending && !channel.subscribed && this._rejected.has(name)) continue;
+      // and then unsubscribe() tells the server. The same goes for a channel
+      // that ran out of time: the server may still accept it (SPEC 6.12).
+      const answerOpen = this._rejected.has(name) || this._expired.has(name);
+      if (channel && !channel.subscriptionPending && !channel.subscribed && answerOpen) continue;
       this.client.unsubscribe(name);
       if (!this.client.channel(name)) this._abandoned.delete(name);
     }
@@ -310,6 +392,7 @@ class SharedConnection {
       // pusher-js sends the subscription from inside the callback. Only an
       // encrypted channel, which the Core refuses, might not (SPEC 4.11).
       this._awaiting.push(channelName);
+      this._sent(channelName);
       callback(null, outcome.result);
       return;
     }

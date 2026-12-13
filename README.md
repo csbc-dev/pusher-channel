@@ -13,7 +13,7 @@ A headless Web Component that subscribes to one channel of a [Pusher-protocol](h
 
 This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
 
-> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel 13.45 with Reverb 1.14, and against Laravel Rust 0.1.4 with the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, a signature the server refuses, and a change of user without a page load. Not yet run on Laravel Cloud.
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel 13.45 with Reverb 1.14, and against Laravel Rust 0.1.4 with the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, a signature the server refuses, and a change of user without a page load. The time limits for authorization and for the server's answer (see [Errors](#errors)) were run only against the in-process server. Not yet run on Laravel Cloud.
 
 ## Install
 
@@ -132,7 +132,7 @@ The value is `null` until the socket connects and while it reconnects, and a rec
 | `PUSHER_CHANNEL_CLIENT_UNAVAILABLE` | `pusher-js` could not be loaded | No — call `subscribe()` |
 | `PUSHER_CHANNEL_CONNECTION_ERROR` | Socket or server error, with `pusherCode` if given | By `pusher-js` if the socket closed, unless the state is `disconnected` or `failed` |
 | `PUSHER_CHANNEL_AUTH_FAILED` | Authorization failed, or had no answer after 10 seconds, with `status` if a response arrived | No — call `subscribe()` (a reconnect also retries) |
-| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client or the server refused the channel. A signature the server refused has `pusherCode: 4009` | No — call `subscribe()` (a reconnect also retries a refusal by the server) |
+| `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client or the server refused the channel, or the server did not answer the subscription within 15 seconds. A signature the server refused has `pusherCode: 4009` | No — call `subscribe()` (a reconnect also retries what the server refused or did not answer) |
 
 "Call `subscribe()`" means the command. Writing an input the value it already has, or moving the element, does not retry; changing an input does. A page that renders on every change of `error` and assigns its inputs again would otherwise repeat a refused authorization without end.
 
@@ -141,6 +141,8 @@ The state `unavailable` alone sets no error: `pusher-js` keeps trying to connect
 Connection errors concern the socket, so every element sharing it reports them. A dropped socket reports an error that is cleared when the subscription is restored. An error that leaves the socket open, such as Reverb's refusal of a client event, stays until the subscription succeeds again or is dropped.
 
 With horizontal scaling, Reverb can answer a presence channel late. A signature refused for another channel on the same socket can then show on the presence element first, until that answer arrives.
+
+A subscription that has no answer 15 seconds after it was sent fails with `PUSHER_CHANNEL_SUBSCRIBE_FAILED`. Reverb answers some subscriptions only with an error that names no channel, such as a 4200 for a request it cannot read; that shows as a connection error first, and the time limit then ends the subscription so that `subscribe()` can send it again. If the server accepts the subscription after the limit, the element becomes subscribed and the error is cleared.
 
 ## Connection sharing
 
