@@ -38,6 +38,29 @@ function readXsrfCookie(): string | null {
   }
 }
 
+/** The inputs of one request, as far as the element needs them to tell a change. */
+interface AppliedInputs {
+  /** The attributes that the request was built from, in the order of `REQUEST_ATTRIBUTES`. */
+  readonly attributes: string;
+  readonly authHeaders: Readonly<Record<string, string>> | null;
+  readonly authorizer: ChannelAuthorizer | null;
+}
+
+/** `manual` decides whether there is a request, not what it asks for. */
+const REQUEST_ATTRIBUTES = SHELL_INPUTS.flatMap(({ attribute }) =>
+  attribute && attribute !== "manual" ? attribute : []);
+
+/** By value, like the connection identity (SPEC 5.1): the setter copies the object on every write. */
+function sameHeaders(
+  a: Readonly<Record<string, string>> | null,
+  b: Readonly<Record<string, string>> | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length
+    && names.every((name) => Object.prototype.hasOwnProperty.call(b, name) && a[name] === b[name]);
+}
+
 /**
  * `<pusher-channel>` — declarative subscription to one Pusher-protocol channel.
  *
@@ -56,9 +79,19 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   private _authorizer: ChannelAuthorizer | null = null;
   /** Explicit subscribe()/unsubscribe(); `null` defers to `manual`. */
   private _requested: boolean | null = null;
+  /** subscribe() was called since the last reconciliation: it retries a failed request. */
+  private _commanded = false;
   /** Removed, and no command since: the next reconciliation ends `_requested`. */
   private _removed = false;
   private _scheduled = false;
+  /**
+   * The inputs of the request the Core has; `null` while the element asks for
+   * none. A reconciliation that finds them unchanged leaves the Core alone:
+   * to the Core an equal subscribe() is a retry (SPEC 6.3), and a page that
+   * writes its inputs again whenever `error` changes would retry a refused
+   * authorization without end (SPEC 4.15).
+   */
+  private _applied: AppliedInputs | null = null;
 
   connectedCallback(): void {
     this._removed = false; // A move is not a removal.
@@ -163,6 +196,8 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
 
   private _request(value: boolean): void {
     this._requested = value;
+    // Of several commands, the last one counts (SPEC 4.6).
+    this._commanded = value;
     // A command given after a removal outlives it (SPEC 4.8).
     this._removed = false;
     this._schedule();
@@ -182,19 +217,33 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
   }
 
   private _reconcile(): void {
+    const commanded = this._commanded;
+    this._commanded = false;
     if (!this.isConnected) {
       // A removal ends a command; an element not inserted yet keeps it (SPEC 4.8).
       if (this._removed) this._requested = null;
       this._removed = false;
-      this._core.unsubscribe();
+      this._idle();
       return;
     }
     // Incomplete is not an error: the framework may still be filling it in.
+    // That holds for the server as for the key and the channel (SPEC 4.7).
     const wanted = this._requested ?? !this.manual;
-    if (!wanted || !this.appKey || !this.channel) {
-      this._core.unsubscribe();
+    if (!wanted || !this.appKey || !this.channel || (!this.host && !this.cluster)) {
+      this._idle();
       return;
     }
+    const inputs: AppliedInputs = {
+      attributes: JSON.stringify(REQUEST_ATTRIBUTES.map((name) => this.getAttribute(name))),
+      authHeaders: this._authHeaders,
+      authorizer: this._authorizer,
+    };
+    // Only a command, a changed input or an insertion reaches the Core (SPEC 4.15).
+    if (!commanded && this._applied !== null
+      && inputs.attributes === this._applied.attributes
+      && sameHeaders(inputs.authHeaders, this._applied.authHeaders)
+      && inputs.authorizer === this._applied.authorizer) return;
+    this._applied = inputs;
     const options: PusherSubscriptionOptions = {
       appKey: this.appKey,
       channel: this.channel,
@@ -211,6 +260,12 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
     if (this._authHeaders) options.authHeaders = this._authHeaders;
     if (this._authorizer) options.authorizer = this._authorizer;
     this._core.subscribe(options);
+  }
+
+  /** The element asks for no subscription; whatever it asks for next is new. */
+  private _idle(): void {
+    this._applied = null;
+    this._core.unsubscribe();
   }
 
   private _read(attribute: string): string {

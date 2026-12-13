@@ -71,10 +71,12 @@ class FakeConnection extends Emitter {
   state = "connecting";
   socket_id = "1.1";
 
+  /** Like pusher-js: `state_change` first, then the state by its own name. */
   go(state: string): void {
     const previous = this.state;
     this.state = state;
     this.emit("state_change", { previous, current: state });
+    this.emit(state);
   }
 }
 
@@ -113,6 +115,44 @@ export class FakePusher implements PusherClientLike {
   disconnect(): void {
     this.disconnects++;
     this.connection.go("disconnected");
+  }
+}
+
+/**
+ * Sends subscriptions as pusher-js does: at once while the socket is open, and
+ * its whole table when the socket connects, from a listener bound before any of
+ * the pool's. A sent channel is pending until it is answered. A signed one is
+ * authorized first, through the handler the pool installed.
+ */
+export class SendingPusher extends FakePusher {
+  constructor(appKey: string, options: any) {
+    super(appKey, options);
+    this.connection.bind("connected", () => {
+      for (const channel of this.channels.values()) {
+        // pusher-js forgets both when the socket drops.
+        channel.subscribed = false;
+        channel.subscriptionPending = false;
+        this._send(channel);
+      }
+    });
+  }
+  override subscribe(name: string): FakeChannel {
+    const channel = super.subscribe(name);
+    if (this.connection.state === "connected") this._send(channel);
+    return channel;
+  }
+  private _send(channel: FakeChannel): void {
+    if (channel.subscribed || channel.subscriptionPending) return;
+    channel.subscriptionPending = true;
+    if (!/^(?:private|presence)-/.test(channel.name)) return;
+    this.options.channelAuthorization.customHandler(
+      { socketId: this.connection.socket_id, channelName: channel.name },
+      (error: Error | null) => {
+        if (!error) return;
+        channel.subscriptionPending = false;
+        channel.emit("pusher:subscription_error", { type: "AuthError", error: error.message });
+      },
+    );
   }
 }
 
