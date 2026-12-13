@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { authorizeChannel } from "../src/core/authorizeChannel.js";
+import { AUTH_TIMEOUT_MS, authorizeChannel } from "../src/core/authorizeChannel.js";
 import { PusherChannelCore } from "../src/core/PusherChannelCore.js";
 import type { PusherConnectionOptions } from "../src/types.js";
 import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
@@ -116,12 +116,67 @@ describe("authorizeChannel", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // An authorization has 10 seconds, whichever way it is made (SPEC 6.9).
+  describe("the time limit", () => {
+    const LATE = {
+      ok: false,
+      error: {
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization failed: The authorizer did not answer in time.",
+      },
+    };
+
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it("is 10 seconds for the request", async () => {
+      const timeout = vi.spyOn(AbortSignal, "timeout");
+      await authorizeChannel(PARAMS, base);
+      expect(AUTH_TIMEOUT_MS).toBe(10_000);
+      expect(timeout).toHaveBeenCalledWith(AUTH_TIMEOUT_MS);
+      expect(fetchMock.mock.calls[0][1].signal).toBe(timeout.mock.results[0].value);
+    });
+
+    // Without it pusher-js keeps the channel pending for the life of the socket.
+    it("is the same for an authorizer that does not answer, and no shorter", async () => {
+      const settled = vi.fn();
+      void authorizeChannel(PARAMS, { ...base, authorizer: () => new Promise<never>(() => {}) }).then(settled);
+      await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith(LATE);
+    });
+
+    it("makes a late answer count for nothing, whatever it is", async () => {
+      for (const late of [() => ({ auth: "k:own" }), () => { throw new Error("denied"); }]) {
+        const authorizer = () => new Promise<{ auth: string }>((resolve) => setTimeout(resolve, AUTH_TIMEOUT_MS + 1)).then(late);
+        const outcome = authorizeChannel(PARAMS, { ...base, authorizer });
+        await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS + 1);
+        expect(await outcome).toEqual(LATE);
+      }
+    });
+
+    it("leaves no timer behind once the authorizer has answered, also without a promise", async () => {
+      const answers: [() => unknown, object][] = [
+        [async () => ({ auth: "k:own" }), { ok: true }],
+        [() => ({ auth: "k:own" }), { ok: true }],
+        [async () => { throw new Error("denied"); }, { ok: false }],
+        [() => { throw new Error("denied"); }, { ok: false }],
+      ];
+      for (const [authorizer, outcome] of answers) {
+        expect(await authorizeChannel(PARAMS, { ...base, authorizer: authorizer as never })).toMatchObject(outcome);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  });
+
   it.each([
     ["a rejection", async () => new Response("", { status: 403 }), { status: 403 }],
     ["a malformed body", async () => new Response("<html>"), { status: 200 }],
     ["a body without auth", async () => new Response("{}"), { status: 200 }],
     ["a null body", async () => new Response("null"), { status: 200 }],
     ["a network error", async () => { throw new TypeError("offline"); }, {}],
+    ["a request that ran out of time", async () => { throw new DOMException("timed out", "TimeoutError"); }, {}],
   ])("turns %s into an error value", async (_name, respond, extra) => {
     fetchMock.mockImplementation(respond);
     const outcome = await authorizeChannel(PARAMS, base);
@@ -289,6 +344,31 @@ describe("authorization inside a shared connection", () => {
     answer({ auth: "sig" });
     await flush();
     expect(callback).not.toHaveBeenCalled();
+  });
+
+  // pusher-js would keep the channel pending for the life of the socket, and
+  // ask nobody again for a pending channel (SPEC 6.9).
+  it("ends the subscription when the authorizer does not answer in time, and ignores a later answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const { core, client, callback, answer } = await setup();
+      vi.advanceTimersByTime(AUTH_TIMEOUT_MS);
+      await flush();
+      expect(callback).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledWith(expect.any(Error), null);
+      expect(client.channels.get("private-x")!.subscriptionPending).toBe(false);
+      expect(core.error).toEqual({
+        code: "PUSHER_CHANNEL_AUTH_FAILED",
+        message: "Channel authorization failed: The authorizer did not answer in time.",
+      });
+
+      answer({ auth: "sig" });
+      await flush();
+      expect(callback).toHaveBeenCalledOnce();
+      expect(core.error?.code).toBe("PUSHER_CHANNEL_AUTH_FAILED");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("authorizes with the values it was given, even if the caller changes its object later", async () => {

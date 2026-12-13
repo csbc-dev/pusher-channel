@@ -66,21 +66,21 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
    * Otherwise the previous subscription is dropped first.
    */
   subscribe(options: PusherSubscriptionOptions): void {
-    const request = readOptions(options);
+    const request = readRequest(options);
     if (typeof request === "string") {
       // Straight from the previous error to this one, without `null` between.
       this._drop(channelError("PUSHER_CHANNEL_INVALID_OPTIONS", request));
       return;
     }
-    this._events = new Set(request.events);
-    const key = JSON.stringify([connectionKey(request), request.channel]);
-    if (key === this._key && !this._failed) return;
+    // Nothing of the request is applied before all of it is known to be usable.
+    this._events = new Set(request.options.events);
+    if (request.key === this._key && !this._failed) return;
 
     // A listener that made another request meanwhile wins (SPEC 4.10).
     if (!this._drop(null)) return;
-    this._key = key;
-    this._channelName = request.channel;
-    void this._open(request, this._generation);
+    this._key = request.key;
+    this._channelName = request.options.channel;
+    void this._open(request.options, this._generation);
   }
 
   /** Drop the subscription and clear everything learned from it. */
@@ -322,23 +322,39 @@ export class PusherChannelCore extends EventTarget implements PusherChannelValue
   }
 }
 
-/**
- * Copy the options, then check the copy. A getter can give another value each
- * time it is read, so each option is read once (SPEC 5.5). Returns the copy, or
- * what is wrong with it.
- */
-function readOptions(options: PusherSubscriptionOptions): PusherSubscriptionOptions | string {
-  // Reading a field of `null` or `undefined` would throw (SPEC 6.1).
-  if (typeof options !== "object" || options === null) return "`options` must be an object.";
-  const request = copyOptions(options);
-  return validate(request) ?? request;
+/** What subscribe() acts on: a checked copy of the options, and the identity of the request. */
+interface SubscriptionRequest {
+  readonly options: PusherSubscriptionOptions;
+  readonly key: string;
 }
 
-/** `null` counts as an omitted field (SPEC 4.9). */
+/**
+ * Copy the options, check the copy, and name the request. A getter can give
+ * another value each time it is read, so each option is read once (SPEC 5.5).
+ * Returns the request, or what is wrong with the options.
+ */
+function readRequest(options: PusherSubscriptionOptions): SubscriptionRequest | string {
+  // Reading a field of `null` or `undefined` would throw (SPEC 6.1).
+  if (typeof options !== "object" || options === null) return "`options` must be an object.";
+  try {
+    const copy = copyOptions(options);
+    const invalid = validate(copy);
+    if (invalid !== null) return invalid;
+    // JSON.stringify() throws on a BigInt, and calls a `toJSON` of the caller's.
+    return { options: copy, key: JSON.stringify([connectionKey(copy), copy.channel]) };
+  } catch {
+    // An accessor, an iterator or a `toJSON` of the caller's threw, or a value
+    // cannot be compared. subscribe() must not throw (SPEC 6.1), and the
+    // exception may quote a value, so its text is not passed on (SPEC 4.14).
+    return "The options could not be read.";
+  }
+}
+
 function validate(options: PusherSubscriptionOptions): string | null {
-  // A wrong type in `events` or in `authorizer` would make subscribe() throw
-  // further on (SPEC 6.1).
-  const { appKey, channel, host, cluster, scheme, port, events, authorizer } = options;
+  // A wrong type in `events`, `authHeaders` or `authorizer` would misbehave
+  // further on without an error: a filter that matches nothing, the characters
+  // of a string sent as headers.
+  const { appKey, channel, host, cluster, scheme, port, events, authHeaders, authorizer } = options;
   if (!appKey) return "`appKey` is required.";
   if (!channel) return "`channel` is required.";
   // Another type could make startsWith() below throw (SPEC 6.1), or pass it and
@@ -348,14 +364,19 @@ function validate(options: PusherSubscriptionOptions): string | null {
   // send nothing, and SPEC 6.6 counts it as sent. Out of scope (SPEC 4.11).
   if (channel.startsWith("private-encrypted-")) return "Encrypted channels (`private-encrypted-`) are not supported.";
   if (!host && !cluster) return "Either `host` or `cluster` is required.";
-  if (scheme != null && scheme !== "http" && scheme !== "https") {
+  if (scheme !== undefined && scheme !== "http" && scheme !== "https") {
     return "`scheme` must be \"http\" or \"https\".";
   }
-  if (port != null && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
+  if (port !== undefined && !(Number.isInteger(port) && port >= 1 && port <= 65535)) {
     return "`port` must be an integer between 1 and 65535.";
   }
-  if (events != null && !Array.isArray(events)) return "`events` must be an array of event names.";
-  if (authorizer != null && typeof authorizer !== "function") return "`authorizer` must be a function.";
+  if (events !== undefined && !(Array.isArray(events) && events.every((name) => typeof name === "string"))) {
+    return "`events` must be an array of event names.";
+  }
+  if (authHeaders !== undefined && !isRecord(authHeaders)) {
+    return "`authHeaders` must be an object of header names and values.";
+  }
+  if (authorizer !== undefined && typeof authorizer !== "function") return "`authorizer` must be a function.";
   return null;
 }
 
@@ -364,24 +385,37 @@ function validate(options: PusherSubscriptionOptions): string | null {
  * of the page, so a later change to the caller's object must not reach them
  * (SPEC 5.5). Each field is read once, by name, so inherited fields and
  * accessors count; the type stops a new option from compiling until it is
- * listed here. `events` is read at once and needs no copy.
+ * listed here. A value of the wrong type is kept as it is, for validate().
  */
 function copyOptions(options: PusherSubscriptionOptions): PusherSubscriptionOptions {
-  const { authHeaders } = options;
+  const authHeaders = given(options.authHeaders);
+  const events = given(options.events);
   const copy: { [K in keyof Required<PusherSubscriptionOptions>]: PusherSubscriptionOptions[K] } = {
-    appKey: options.appKey,
-    host: options.host,
-    port: options.port,
-    scheme: options.scheme,
-    path: options.path,
-    cluster: options.cluster,
-    authEndpoint: options.authEndpoint,
-    authHeaders: authHeaders && { ...authHeaders },
-    authorizer: options.authorizer,
-    identity: options.identity,
-    csrfHeader: options.csrfHeader,
-    channel: options.channel,
-    events: options.events,
+    appKey: given(options.appKey),
+    host: given(options.host),
+    port: given(options.port),
+    scheme: given(options.scheme),
+    path: given(options.path),
+    cluster: given(options.cluster),
+    authEndpoint: given(options.authEndpoint),
+    authHeaders: isRecord(authHeaders) ? { ...authHeaders } : authHeaders,
+    authorizer: given(options.authorizer),
+    identity: given(options.identity),
+    csrfHeader: given(options.csrfHeader),
+    channel: given(options.channel),
+    events: Array.isArray(events) ? [...events] : events,
   };
   return copy;
+}
+
+/**
+ * `null` and the empty string count as an omitted field (SPEC 4.9). The
+ * declared types have no `null`, so the result keeps the declared type.
+ */
+function given<T>(value: T): T {
+  return value === null || value === "" ? (undefined as T) : value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

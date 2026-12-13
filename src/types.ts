@@ -109,7 +109,10 @@ export interface ChannelAuthorizationResult {
   shared_secret?: string;
 }
 
-/** Replaces the built-in authorization request entirely. */
+/**
+ * Replaces the built-in authorization request entirely, and has the same time
+ * to answer: after 10 seconds the authorization has failed (SPEC 6.9).
+ */
 export type ChannelAuthorizer = (
   params: ChannelAuthorizationParams,
 ) => Promise<ChannelAuthorizationResult>;

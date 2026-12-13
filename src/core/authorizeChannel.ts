@@ -7,6 +7,7 @@ import type {
 } from "../types.js";
 
 export const DEFAULT_AUTH_ENDPOINT = "/broadcasting/auth";
+/** How long an authorization may take, by the request or by an `authorizer` (SPEC 6.9). */
 export const AUTH_TIMEOUT_MS = 10_000;
 
 export type AuthorizationOutcome =
@@ -26,7 +27,7 @@ export async function authorizeChannel(
   try {
     let result: ChannelAuthorizationResult;
     if (options.authorizer) {
-      result = await options.authorizer(params);
+      result = await inTime(options.authorizer(params));
     } else {
       // Empty counts as omitted, as in connectionKey() (SPEC 4.9).
       const endpoint = options.authEndpoint || DEFAULT_AUTH_ENDPOINT;
@@ -80,6 +81,23 @@ export async function authorizeChannel(
   } catch (cause) {
     return failed(`Channel authorization failed: ${messageOf(cause)}`, status);
   }
+}
+
+/**
+ * Bounds an `authorizer` as `AbortSignal.timeout()` bounds the request. Without
+ * an answer pusher-js keeps the channel pending for the life of the socket, and
+ * for a pending channel it asks nobody again: an equal subscribe() is not a
+ * retry, and unsubscribe() then subscribe() only cancels and reinstates it. An
+ * answer that comes after the limit settles nothing any more (SPEC 6.9).
+ */
+function inTime<T>(answer: T | Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("The authorizer did not answer in time.")),
+      AUTH_TIMEOUT_MS,
+    );
+    Promise.resolve(answer).then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 /**

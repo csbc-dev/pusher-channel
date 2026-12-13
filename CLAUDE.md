@@ -49,7 +49,10 @@ On Windows, start vitest from a path with an upper-case drive letter (`C:\...`).
 - **`_sweep()` keeps a refused channel that nobody holds.** The 4009 may have been another subscription's (SPEC 6.6), so the server may still hold this one, and `pusher-js` ignores a success for a channel it has dropped. It stays until it is answered or the connection state changes.
 - **The early return in `_answered()`.** It keeps the refusal taken for an earlier subscription of the same channel: the answer may be that subscription's late success, and only a further answer tells (SPEC 6.6).
 - **`authHeaders` and `authorizer` have no attribute.** Credentials must not reach markup.
-- **An incomplete element is idle, not an error.** Frameworks stamp attributes one at a time.
+- **An incomplete element is idle, not an error.** Frameworks stamp attributes one at a time. `host` counts like `app-key` and `channel` (SPEC 4.7).
+- **`_applied` in `PusherChannel.ts` looks like state the Shell should not hold.** It is what the element last asked for, not what it got. Without it every reconciliation calls `subscribe()` on the Core, where an equal call retries a failed request (SPEC 6.3): a page that assigns its inputs again on every change of `error` then repeats a refused authorization without end (SPEC 4.15).
+- **`inTime()` around the `authorizer` in `authorizeChannel.ts`.** `pusher-js` keeps a channel pending until its authorization answers, and for a pending channel `unsubscribe()` then `subscribe()` only cancels and reinstates. Without the limit nothing but a new socket asks again (SPEC 6.9).
+- **The `try` in `readRequest()` covers the connection key too**, and its message does not name the cause. `JSON.stringify()` throws on a `BigInt` and calls a `toJSON` of the caller's, and the exception may quote a value (SPEC 4.14).
 - **The authorization response body is not put into `error`.** It may hold application details.
 - **`globalThis.Pusher` is tried before `import("pusher-js")`.** Buildless pages cannot resolve the bare specifier.
 

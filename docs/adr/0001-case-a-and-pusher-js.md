@@ -57,6 +57,7 @@ Behaviour of `pusher-js` 8.6 this package compensates for:
 |---|---|
 | `unsubscribe()` while authorization is pending only cancels; a later reconnect subscribes again | `SharedConnection._sweep()` |
 | A custom authorization handler loses the HTTP status | Typed failure kept per channel |
+| A custom authorization handler that never answers leaves the channel pending for the life of the socket, and `unsubscribe()` then `subscribe()` only cancels and reinstates a pending channel | An `authorizer` gets the time limit of the request (SPEC 6.9) |
 | An authorization answer is used even after its socket is gone | Socket id compared before use |
 | An authorization answer is used even when the channel is no longer pending: the subscription is sent for a channel that is subscribed or dropped, and a failure is reported on a subscribed channel | Discarded unless the channel is pending (SPEC 6.6) |
 | A lost connection clears `channel.subscribed` without an event | Derived from `state_change` |

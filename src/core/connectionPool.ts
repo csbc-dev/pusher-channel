@@ -1,4 +1,4 @@
-import { authorizeChannel } from "./authorizeChannel.js";
+import { DEFAULT_AUTH_ENDPOINT, authorizeChannel } from "./authorizeChannel.js";
 import { channelError, fromConnectionError } from "./errors.js";
 import type {
   ChannelAuthorizationParams,
@@ -53,7 +53,8 @@ function authorizerId(authorizer: ChannelAuthorizer | undefined): number {
 /**
  * Identity of a connection. Everything that decides *who* the socket is
  * authorized as is included, so elements holding different credentials never
- * share a socket.
+ * share a socket. Values are compared as written, after the defaults: an
+ * omitted endpoint and Laravel's, spelled out, are one endpoint (SPEC 5.1).
  */
 export function connectionKey(options: PusherConnectionOptions): string {
   return JSON.stringify([
@@ -63,7 +64,7 @@ export function connectionKey(options: PusherConnectionOptions): string {
     options.scheme ?? "https",
     options.path ?? "",
     options.cluster ?? "",
-    options.authEndpoint ?? "",
+    options.authEndpoint || DEFAULT_AUTH_ENDPOINT,
     Object.entries(options.authHeaders ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)),
     authorizerId(options.authorizer),
     options.identity ?? "",

@@ -78,9 +78,11 @@ A rejected token appears as `error.status === 419`. That response sets no new co
 | `identity` | `identity` | Any name for the current user, such as the user id, to keep users on separate sockets. Never sent. See [When access changes](#when-access-changes) |
 | `manual` | `manual` | Do not subscribe until `subscribe()` is called |
 | `authHeaders` | — | Extra headers for the authorization request |
-| `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request. On a presence channel, `channel_data` is required: a JSON object in a string. Assign the same function each time (see [Connection sharing](#connection-sharing)) |
+| `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request, and has the same 10 seconds to answer. On a presence channel, `channel_data` is required: a JSON object in a string. Assign the same function each time (see [Connection sharing](#connection-sharing)) |
 
 `authHeaders` and `authorizer` have no attribute so that credentials do not end up in markup.
+
+While `app-key` or `channel` is empty, or neither `host` nor `cluster` is set, the element stays idle and reports no error, so the inputs may arrive one at a time. Writing an input the value it already has changes nothing.
 
 ## Outputs
 
@@ -94,7 +96,7 @@ A rejected token appears as `error.status === 419`. That response sets no new co
 | `me` | `pusher-channel:me-changed` | `{ id, info }` or `null` (presence channels) |
 | `error` | `pusher-channel:error` | `{ code, message, status?, pusherCode? }` or `null` |
 
-Commands: `subscribe()`, `unsubscribe()`, `send(event, data)`.
+Commands: `subscribe()`, `unsubscribe()`, `send(event, data)`. `send()` returns whether the frame was handed to the socket; the protocol has no delivery receipt.
 
 ### Two things to know about messages
 
@@ -122,15 +124,19 @@ The value is `null` until the socket connects and while it reconnects, and a rec
 
 ## Errors
 
-`subscribe()` and `unsubscribe()` never throw; failures appear in `error`. `send()` throws when misused.
+`subscribe()` and `unsubscribe()` never throw; failures appear in `error`. `send()` throws when misused, or when `data` cannot be serialized as JSON.
 
 | `code` | Meaning | Retried automatically |
 |---|---|---|
 | `PUSHER_CHANNEL_INVALID_OPTIONS` | Missing, malformed or unsupported input, such as an encrypted channel | No — fix the input |
 | `PUSHER_CHANNEL_CLIENT_UNAVAILABLE` | `pusher-js` could not be loaded | No — call `subscribe()` |
 | `PUSHER_CHANNEL_CONNECTION_ERROR` | Socket or server error, with `pusherCode` if given | By `pusher-js` if the socket closed, unless the state is `disconnected` or `failed` |
-| `PUSHER_CHANNEL_AUTH_FAILED` | Authorization failed, with `status` if a response arrived | No — call `subscribe()` (a reconnect also retries) |
+| `PUSHER_CHANNEL_AUTH_FAILED` | Authorization failed, or had no answer after 10 seconds, with `status` if a response arrived | No — call `subscribe()` (a reconnect also retries) |
 | `PUSHER_CHANNEL_SUBSCRIBE_FAILED` | The client or the server refused the channel. A signature the server refused has `pusherCode: 4009` | No — call `subscribe()` (a reconnect also retries a refusal by the server) |
+
+"Call `subscribe()`" means the command. Writing an input the value it already has, or moving the element, does not retry; changing an input does. A page that renders on every change of `error` and assigns its inputs again would otherwise repeat a refused authorization without end.
+
+The state `unavailable` alone sets no error: `pusher-js` keeps trying to connect, and `connectionState` reports it.
 
 Connection errors concern the socket, so every element sharing it reports them. A dropped socket reports an error that is cleared when the subscription is restored. An error that leaves the socket open, such as Reverb's refusal of a client event, stays until the subscription succeeds again or is dropped.
 
@@ -139,6 +145,8 @@ With horizontal scaling, Reverb can answer a presence channel late. A signature 
 ## Connection sharing
 
 Elements with the same endpoint and credentials share one socket, and elements on the same channel share one subscription. Different `authHeaders`, `authorizer` or `identity` values use separate sockets. An unused socket closes after one second.
+
+The protocol does not send a client event back to the socket it came from. Elements of one page that share the sender's socket therefore do not receive what `send()` sends.
 
 `authHeaders` is compared by value, but `authorizer` by reference. Assign the same function each time, not a new one on every render: a new function opens another socket and authorizes again, and the old client stays in memory until the page unloads.
 
@@ -160,6 +168,7 @@ The server decides once per subscription and socket. The protocol cannot end a s
 
 - Encrypted channels (`private-encrypted-*`), whichever `pusher-js` build is loaded. They are refused with `PUSHER_CHANNEL_INVALID_OPTIONS` before anything is sent.
 - User authentication (`signin`) and watchlist events
+- The cache-miss notification (`pusher:cache_miss`) of cache channels. The channels themselves work like any other.
 - The sender of a client event. On presence channels the protocol adds the sender's user id, but `pusher-js` 8 passes it only to listeners bound to one event name. A name inside `data` is whatever the sender wrote.
 - Sharing a socket with an existing Laravel Echo instance
 
