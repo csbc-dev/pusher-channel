@@ -277,6 +277,7 @@ describe("<pusher-channel>", () => {
       ["a property is written the value it has", (element) => { element.channel = "orders"; }],
       ["`authHeaders` is written an equal object", (element) => { element.authHeaders = { A: "1" }; }],
       ["`authorizer` is written the same function", (element) => { element.authorizer = authorizer; }],
+      ["a missing attribute is written the empty value it reads as", (element) => { element.cluster = ""; }],
       ["the element moves", (element) => {
         const parent = document.createElement("div");
         document.body.append(parent);
@@ -291,6 +292,22 @@ describe("<pusher-channel>", () => {
       expect(FakePusher.last.channels.get("orders")).toBe(channel);
       expect(element.error).toMatchObject({ message: "refused" });
       expect(errors).not.toHaveBeenCalled();
+    });
+
+    it("of headers that are not a plain object is an error, not a request without them", async () => {
+      const element = await mount({}, { authHeaders: new Headers({ A: "1" }) });
+      expect(element.error?.code).toBe("PUSHER_CHANNEL_INVALID_OPTIONS");
+      expect(FakePusher.instances).toHaveLength(0);
+      element.authHeaders = {};
+      await flush();
+      expect(element.error).toBeNull();
+      expect(FakePusher.instances).toHaveLength(1);
+      element.authHeaders = new Headers({ A: "1" }) as never;
+      await flush();
+      expect(element.error?.code).toBe("PUSHER_CHANNEL_INVALID_OPTIONS");
+      element.authHeaders = null;
+      await flush();
+      expect(element.error).toBeNull();
     });
 
     it("is retried when an input changes its value", async () => {
