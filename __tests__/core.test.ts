@@ -80,6 +80,12 @@ describe("PusherChannelCore", () => {
       ["`events`", { events: "A B" as never }],
       ["`events`", { events: 5 as never }],
       ["`events`", { events: new Set(["A"]) as never }],
+      // A filter with such a name would match no event, without an error.
+      ["`events`", { events: [1] as never }],
+      ["`events`", { events: ["A", null] as never }],
+      // The characters of a string, or the items of an array, would be sent as headers.
+      ["`authHeaders`", { authHeaders: "Bearer x" as never }],
+      ["`authHeaders`", { authHeaders: ["Bearer x"] as never }],
       ["`authorizer`", { authorizer: "x" as never }],
     ])("rejects an invalid %s through `error`", async (text, extra) => {
       core.subscribe({ ...options, ...extra });
@@ -99,11 +105,70 @@ describe("PusherChannelCore", () => {
       expect(connectionKey(options)).toBe(connectionKey({ ...options, [name]: undefined } as never));
     });
 
+    // SPEC 4.9. The empty `scheme` used to be refused, alone among them.
+    it.each(["host", "scheme", "path", "cluster", "authEndpoint", "identity"])(
+      "treats an empty `%s` as omitted",
+      async (name) => {
+        const sent = (client: FakePusher) => ({ ...client.options, channelAuthorization: null });
+        const empty = { ...options, cluster: "eu", [name]: "" };
+        core.subscribe(empty as never);
+        await flush();
+        expect(core.error).toBeNull();
+        const first = FakePusher.last;
+
+        // The same connection identity, so the same socket.
+        new PusherChannelCore().subscribe({ ...empty, [name]: undefined, channel: "other" } as never);
+        await flush();
+        expect(FakePusher.instances).toEqual([first]);
+
+        // And the same options for pusher-js as a request that leaves it out.
+        new PusherChannelCore().subscribe({ ...empty, [name]: undefined, appKey: uniqueKey() } as never);
+        await flush();
+        expect(sent(first)).toEqual(sent(FakePusher.last));
+      },
+    );
+
     it.each([undefined, null, "orders"])("rejects %j as options without throwing", (value) => {
       core.subscribe(value as never);
       expect(core.error).toEqual({
         code: "PUSHER_CHANNEL_INVALID_OPTIONS", message: "`options` must be an object.",
       });
+    });
+
+    // subscribe() must not throw (SPEC 6.1), whatever the caller's object does
+    // when it is read, and the exception may quote a value (SPEC 4.14).
+    it.each<[string, (request: object) => object]>([
+      ["an accessor that throws", (request) =>
+        Object.defineProperty(request, "identity", { get() { throw new Error("s3cr3t"); } })],
+      ["a header accessor that throws", (request) =>
+        ({ ...request, authHeaders: { get A(): string { throw new Error("s3cr3t"); } } })],
+      ["an `events` whose iterator throws", (request) => {
+        const events = ["B"];
+        (events as { [Symbol.iterator]: unknown })[Symbol.iterator] = () => { throw new Error("s3cr3t"); };
+        return { ...request, events };
+      }],
+      ["a `toJSON` that throws", (request) =>
+        ({ ...request, identity: { toJSON() { throw new Error("s3cr3t"); } } })],
+      // JSON.stringify(), which names the request, throws on these.
+      ["a BigInt as `identity`", (request) => ({ ...request, identity: 1n })],
+      ["a BigInt as `appKey`", (request) => ({ ...request, appKey: 1n })],
+      ["a BigInt as `host`", (request) => ({ ...request, host: 1n })],
+      ["a BigInt as `path`", (request) => ({ ...request, path: 1n })],
+      ["a BigInt as `authEndpoint`", (request) => ({ ...request, authEndpoint: 1n })],
+      ["a BigInt in `authHeaders`", (request) => ({ ...request, authHeaders: { A: 1n } })],
+    ])("reports %s as invalid options, without throwing and without quoting", async (_name, make) => {
+      const { channel } = await open({ events: ["A"] });
+      channel.succeed();
+      const request = make({ ...options, events: ["B"] });
+      expect(() => core.subscribe(request as never)).not.toThrow();
+      expect(core.error).toEqual({
+        code: "PUSHER_CHANNEL_INVALID_OPTIONS", message: "The options could not be read.",
+      });
+      // Like any invalid options, they end the subscription (SPEC 4.3). They
+      // used to leave it, with the filter of the call that threw.
+      expect(core.subscribed).toBe(false);
+      channel.emit("B", 1);
+      expect(core.message).toBeNull();
     });
 
     it("replaces an error without passing through null, and repeats none for the same input", async () => {
@@ -167,6 +232,8 @@ describe("PusherChannelCore", () => {
       expect(key({ csrfHeader: () => ["X-CSRF-TOKEN", "x"] })).toBe(key({}));
       expect(key({ authorizer: a })).toBe(key({ authorizer: a }));
       expect(key({ scheme: "https" })).toBe(key({}));
+      // Compared after the defaults (SPEC 5.1): these two used to open two sockets.
+      expect(key({ authEndpoint: "/broadcasting/auth" })).toBe(key({}));
       const distinct = [
         {}, { authorizer: a }, { authorizer: b }, { authHeaders: { A: "1" } }, { port: 1 },
         { scheme: "http" as const }, { path: "/x" }, { cluster: "eu" }, { authEndpoint: "/x" },
@@ -183,6 +250,16 @@ describe("PusherChannelCore", () => {
       core.addEventListener("pusher-channel:message", (e) => messages.push((e as CustomEvent).detail));
       for (const name of ["A", "B", "pusher:x", "pusher_internal:x"]) channel.emit(name, 1);
       expect(messages).toEqual([{ event: "A", data: 1 }]);
+    });
+
+    // The cache-miss notification of a cache channel is out of scope (SPEC 1).
+    it("subscribes to a cache channel like any other, and hides its cache miss", async () => {
+      const { channel } = await open({ channel: "cache-prices" });
+      channel.succeed();
+      channel.emit("pusher:cache_miss", {});
+      expect(core).toMatchObject({ subscribed: true, message: null, error: null });
+      channel.emit("price", 1);
+      expect(core.message).toEqual({ event: "price", data: 1 });
     });
 
     it("delivers identical messages twice", async () => {
@@ -461,6 +538,35 @@ describe("PusherChannelCore", () => {
         connectionState: "connecting", socketId: null, subscribed: false, members: [], me: null,
       });
     });
+
+    // The channel is still the same one, and `error` holds the reason (SPEC 4.4).
+    it("keeps `message` and `error` when the connection is lost", async () => {
+      const { client, channel } = await open();
+      client.connection.go("connected");
+      channel.succeed();
+      channel.emit("E", 1);
+      const messages = vi.fn();
+      core.addEventListener("pusher-channel:message", messages);
+      client.connection.emit("error", { type: "WebSocketError", error: { data: { code: 1006, message: "" } } });
+      for (const state of ["connecting", "unavailable"]) {
+        client.connection.go(state);
+        expect(core.message).toEqual({ event: "E", data: 1 });
+        expect(core.error).toMatchObject({ code: "PUSHER_CHANNEL_CONNECTION_ERROR", pusherCode: 1006 });
+      }
+      expect(messages).not.toHaveBeenCalled();
+    });
+
+    // The state of the socket that holds the subscription (SPEC 4.3).
+    it("is `initialized` once dropped, also while another holder keeps the socket connected", async () => {
+      const { client } = await open();
+      client.connection.go("connected");
+      const other = new PusherChannelCore();
+      other.subscribe({ ...options, channel: "other" });
+      await flush();
+      core.unsubscribe();
+      expect(core.connectionState).toBe("initialized");
+      expect(other.connectionState).toBe("connected");
+    });
   });
 
   describe("socketId", () => {
@@ -646,6 +752,54 @@ describe("PusherChannelCore", () => {
       expect(core.subscribed).toBe(true);
     });
 
+    // Such as Reverb's refusal of a client event, which any holder can cause (SPEC 6.4).
+    it("keeps an error that leaves the socket open until the subscription succeeds again or is dropped", async () => {
+      const refusal = { type: "PusherError", data: { code: 4200, message: "Invalid message format" } };
+      const { client, channel } = await open();
+      client.connection.go("connected");
+      channel.succeed();
+      client.connection.emit("error", refusal);
+      expect(core.error?.pusherCode).toBe(4200);
+
+      core.subscribe(options); // not failed, so not a retry (SPEC 4.1)
+      await flush();
+      expect(core).toMatchObject({ subscribed: true, error: { pusherCode: 4200 } });
+      channel.succeed(); // as after a reconnect
+      expect(core.error).toBeNull();
+
+      client.connection.emit("error", refusal);
+      core.unsubscribe();
+      expect(core.error).toBeNull();
+    });
+
+    // pusher-js keeps trying by itself; `connectionState` reports it (SPEC 6.10).
+    it("sets no error for `unavailable` alone, and does not count it as a failure", async () => {
+      const { client, channel } = await open();
+      client.connection.go("unavailable");
+      expect(core).toMatchObject({ connectionState: "unavailable", error: null });
+      core.subscribe(options);
+      await flush();
+      expect(client.channels.get("orders")).toBe(channel);
+      expect(client.connects).toBe(0);
+    });
+
+    // The loader bounds the load, which is the browser or `loadPusher` (SPEC 6.11).
+    it("sets no time limit on a load, and asks the loader again after unsubscribe()", async () => {
+      const loader = vi.fn(() => new Promise<never>(() => {}));
+      setConfig({ loadPusher: loader });
+      core.subscribe(options);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(core).toMatchObject({ connectionState: "initialized", error: null });
+
+      core.subscribe(options); // nothing has failed, so nothing is retried
+      await flush();
+      expect(loader).toHaveBeenCalledOnce();
+      core.unsubscribe();
+      core.subscribe(options);
+      await flush();
+      expect(loader).toHaveBeenCalledTimes(2);
+    });
+
     it("normalises the shapes pusher-js uses", () => {
       const code = "PUSHER_CHANNEL_CONNECTION_ERROR";
       const generic = "The connection reported an error.";
@@ -674,6 +828,16 @@ describe("PusherChannelCore", () => {
       expect(() => core.send("a", 1)).toThrow(/client-/);
       expect(() => core.send(1 as never, 1)).toThrow(/client-/);
       expect(() => core.send("client-a", 1)).toThrow(/private or presence/);
+    });
+
+    // After its checks, the answer is the client's (SPEC 6.2).
+    it("returns what the client returns, and passes on what it throws", async () => {
+      const { channel } = await open({ channel: "private-x" });
+      channel.succeed();
+      const trigger = vi.spyOn(channel, "trigger").mockReturnValue(false);
+      expect(core.send("client-a", 1)).toBe(false); // no socket took the frame; not an error
+      trigger.mockImplementation(() => { throw new TypeError("Converting circular structure to JSON"); });
+      expect(() => core.send("client-a", 1)).toThrow(TypeError);
     });
   });
 });

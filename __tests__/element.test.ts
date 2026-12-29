@@ -3,7 +3,7 @@ import { isWcBindable } from "@wc-bindable/core";
 import { bootstrapPusherChannel } from "../src/bootstrapPusherChannel.js";
 import { PusherChannel } from "../src/components/PusherChannel.js";
 import { LINGER_MS } from "../src/core/connectionPool.js";
-import { FakePusher, flush, uniqueKey } from "./fakePusher.js";
+import { FakeChannel, FakePusher, flush, uniqueKey } from "./fakePusher.js";
 
 bootstrapPusherChannel();
 
@@ -25,10 +25,11 @@ describe("<pusher-channel>", () => {
     vi.unstubAllGlobals();
   });
 
-  async function mount(attributes: Record<string, string> = {}): Promise<PusherChannel> {
+  async function mount(attributes: Record<string, string> = {}, properties: object = {}): Promise<PusherChannel> {
     const element = document.createElement("pusher-channel") as PusherChannel;
     const all = { "app-key": appKey, host: "ws.test", channel: "orders", ...attributes };
     for (const [name, value] of Object.entries(all)) element.setAttribute(name, value);
+    Object.assign(element, properties);
     document.body.append(element);
     await flush();
     return element;
@@ -113,6 +114,17 @@ describe("<pusher-channel>", () => {
     element.channel = "orders";
     await flush();
     expect(FakePusher.instances).toHaveLength(1);
+  });
+
+  // The server is as likely to arrive late as the key or the channel (SPEC 4.7).
+  it("stays idle without an error while neither host nor cluster is given", async () => {
+    const element = await mount({ host: "" });
+    expect(element).toMatchObject({ error: null, connectionState: "initialized" });
+    expect(FakePusher.instances).toHaveLength(0);
+    element.host = "ws.test";
+    await flush();
+    expect(FakePusher.instances).toHaveLength(1);
+    expect(element.error).toBeNull();
   });
 
   it("reports an unusable port, and only once", async () => {
@@ -245,6 +257,112 @@ describe("<pusher-channel>", () => {
     expect(element.error).toBeNull();
     FakePusher.last.channels.get("orders")!.succeed();
     expect(element.subscribed).toBe(true);
+  });
+
+  // To the Core an equal subscribe() is a retry (SPEC 6.3), so the element
+  // hands it one only for a command or a change (SPEC 4.15).
+  describe("a failed request", () => {
+    const authorizer = async () => ({ auth: "" });
+
+    async function failed(): Promise<{ element: PusherChannel; channel: FakeChannel }> {
+      const element = await mount({}, { authHeaders: { A: "1" }, authorizer });
+      const channel = FakePusher.last.channels.get("orders")!;
+      channel.emit("pusher:subscription_error", { error: "refused" });
+      expect(element.error).not.toBeNull();
+      return { element, channel };
+    }
+
+    it.each<[string, (element: PusherChannel) => void]>([
+      ["an attribute is written the value it has", (element) => element.setAttribute("host", "ws.test")],
+      ["a property is written the value it has", (element) => { element.channel = "orders"; }],
+      ["`authHeaders` is written an equal object", (element) => { element.authHeaders = { A: "1" }; }],
+      ["`authorizer` is written the same function", (element) => { element.authorizer = authorizer; }],
+      ["the element moves", (element) => {
+        const parent = document.createElement("div");
+        document.body.append(parent);
+        parent.append(element);
+      }],
+    ])("is not retried when %s", async (_name, write) => {
+      const { element, channel } = await failed();
+      const errors = vi.fn();
+      element.addEventListener("pusher-channel:error", errors);
+      write(element);
+      await flush();
+      expect(FakePusher.last.channels.get("orders")).toBe(channel);
+      expect(element.error).toMatchObject({ message: "refused" });
+      expect(errors).not.toHaveBeenCalled();
+    });
+
+    it("is retried when an input changes its value", async () => {
+      const { element, channel } = await failed();
+      element.events = "A";
+      await flush();
+      expect(FakePusher.last.channels.get("orders")).not.toBe(channel);
+      expect(element.error).toBeNull();
+    });
+
+    it("is requested again when the element is inserted after a removal", async () => {
+      const { element, channel } = await failed();
+      element.remove();
+      await flush();
+      document.body.append(element);
+      await flush();
+      expect(FakePusher.last.channels.get("orders")).not.toBe(channel);
+      expect(element.error).toBeNull();
+    });
+
+    // A render that runs on every change of `error` and assigns its props again
+    // used to ask for authorization without end: 1,444 requests a second
+    // against a local endpoint that answered 403.
+    it("is not repeated by a page that writes its inputs again whenever `error` changes", async () => {
+      /** Authorizes as pusher-js does, and fails the channel when it is refused. */
+      class AuthorizingPusher extends FakePusher {
+        subscribe(name: string): FakeChannel {
+          const channel = super.subscribe(name);
+          channel.subscriptionPending = true;
+          this.options.channelAuthorization.customHandler(
+            { socketId: this.connection.socket_id, channelName: name },
+            (error: Error | null) => {
+              channel.subscriptionPending = false;
+              if (error) channel.emit("pusher:subscription_error", { type: "AuthError", error: error.message });
+            },
+          );
+          return channel;
+        }
+      }
+      vi.stubGlobal("Pusher", AuthorizingPusher);
+      const refuse = vi.fn(async (): Promise<never> => { throw new Error("403"); });
+      const element = document.createElement("pusher-channel") as PusherChannel;
+      const render = vi.fn(() => {
+        Object.assign(element, {
+          appKey, host: "ws.test", channel: "private-orders", authHeaders: { A: "1" }, authorizer: refuse,
+        });
+      });
+      element.addEventListener("pusher-channel:error", render);
+      render();
+      document.body.append(element);
+      for (let i = 0; i < 10; i++) await flush();
+
+      expect(element.error).toMatchObject({ code: "PUSHER_CHANNEL_AUTH_FAILED" });
+      expect(refuse).toHaveBeenCalledOnce();
+      expect(render).toHaveBeenCalledTimes(2); // the first one, and the one the error caused
+    });
+  });
+
+  it("tells a change of `authHeaders` by value", async () => {
+    const element = await mount();
+    const sockets = async (headers: Record<string, string> | null): Promise<number> => {
+      element.authHeaders = headers;
+      await flush();
+      return FakePusher.instances.length;
+    };
+    expect(await sockets({ A: "1" })).toBe(2);
+    expect(await sockets({ A: "1" })).toBe(2);
+    expect(await sockets({ A: "2" })).toBe(3);
+    expect(await sockets({ B: "2" })).toBe(4);
+    expect(await sockets({ B: "2", C: "3" })).toBe(5);
+    expect(await sockets({ C: "3", B: "2" })).toBe(5);
+    expect(await sockets(null)).toBe(5); // the first socket again
   });
 
   it("forwards send()", async () => {
