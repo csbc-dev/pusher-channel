@@ -86,6 +86,8 @@ describe("PusherChannelCore", () => {
       // The characters of a string, or the items of an array, would be sent as headers.
       ["`authHeaders`", { authHeaders: "Bearer x" as never }],
       ["`authHeaders`", { authHeaders: ["Bearer x"] as never }],
+      ["`authHeaders`", { authHeaders: new Headers({ A: "1" }) as never }],
+      ["`authHeaders`", { authHeaders: new Map([["A", "1"]]) as never }],
       ["`authorizer`", { authorizer: "x" as never }],
     ])("rejects an invalid %s through `error`", async (text, extra) => {
       core.subscribe({ ...options, ...extra });

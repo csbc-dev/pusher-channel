@@ -13,7 +13,7 @@ A headless Web Component that subscribes to one channel of a [Pusher-protocol](h
 
 This is an independent project. It is not affiliated with or endorsed by Pusher or Laravel.
 
-> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel 13.45 with Reverb 1.14, and against Laravel Rust 0.1.4 with the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, a signature the server refuses, and a change of user without a page load. The time limits for authorization and for the server's answer (see [Errors](#errors)) were run only against the in-process server. Not yet run on Laravel Cloud.
+> **Status.** Tested with `pusher-js` 8.6 against an in-process server that implements the published protocol and verifies signatures. Run against Laravel 13.45 with Reverb 1.14, and against Laravel Rust 0.1.4 with the Reverb it bundles, with and without TLS, in Chrome 158, Edge 158, and Playwright's Firefox 151 and WebKit 26.5: private and presence channels, client events, a signature the server refuses, and a change of user without a page load. The time limits for an `authorizer` and for the server's answer (see [Errors](#errors)) were run in Node against Laravel 13.50 with Reverb 1.15, without horizontal scaling: a subscription answered only with a 4200 or a 4301, and, through a proxy that delays it, a success after the limit. Not yet run on Laravel Cloud.
 
 ## Install
 
@@ -77,7 +77,7 @@ A rejected token appears as `error.status === 419`. That response sets no new co
 | `authEndpoint` | `auth-endpoint` | Defaults to `/broadcasting/auth`. Redirects are not followed |
 | `identity` | `identity` | Any name for the current user, such as the user id, to keep users on separate sockets. Never sent. See [When access changes](#when-access-changes) |
 | `manual` | `manual` | Do not subscribe until `subscribe()` is called |
-| `authHeaders` | — | Extra headers for the authorization request |
+| `authHeaders` | — | Extra headers for the authorization request: a plain object, not a `Headers` |
 | `authorizer` | — | `async ({ socketId, channelName }) => ({ auth, channel_data? })`; replaces the request, and has the same 10 seconds to answer. On a presence channel, `channel_data` is required: a JSON object in a string. Assign the same function each time (see [Connection sharing](#connection-sharing)) |
 
 `authHeaders` and `authorizer` have no attribute so that credentials do not end up in markup.

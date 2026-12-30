@@ -778,6 +778,59 @@ describe("a subscription the server does not answer", () => {
     expect(channel.subscriptionPending).toBe(false);
   });
 
+  it("keeps a refusal that was meant for it from passing on to a healthy subscription", async () => {
+    const x = await sent("presence-x"); // its success comes late
+    const y = await sent("private-y"); // the one the server refuses
+    x.client.connection.emit("error", REFUSAL);
+    expect(x.core.error).toEqual(REFUSED);
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(y.core.error).toEqual(UNANSWERED);
+
+    const z = await sent("private-z");
+    succeed(x.client, "presence-x");
+    expect(x.core).toMatchObject({ subscribed: true, error: null });
+    expect(z.core.error).toBeNull();
+    // It was dropped, not kept for the next answer.
+    succeed(x.client, "private-z");
+    expect(z.core).toMatchObject({ subscribed: true, error: null });
+  });
+
+  it("uses up one refusal each, the oldest first, and leaves its own alone", async () => {
+    const x = await sent("presence-x");
+    const y = await sent("presence-y");
+    x.client.connection.emit("error", { ...REFUSAL });
+    x.client.connection.emit("error", { ...REFUSAL });
+    // Sent again, x runs out of time while a refusal is still held for it.
+    x.core.subscribe(request("presence-x"));
+    await flush();
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(x.core.error).toEqual(UNANSWERED);
+
+    const z = await sent("private-z");
+    succeed(x.client, "presence-y"); // the refusal held for y is used up
+    expect(y.core).toMatchObject({ subscribed: true, error: null });
+    expect(z.core.error).toBeNull();
+    succeed(x.client, "presence-x"); // the one held for x is not
+    expect(z.core.error).toEqual(REFUSED);
+  });
+
+  it("uses up a second refusal when another subscription runs out of time", async () => {
+    const x = await sent("presence-x");
+    const y = await sent("presence-y");
+    const a = await sent("private-a");
+    await sent("private-b");
+    x.client.connection.emit("error", { ...REFUSAL });
+    x.client.connection.emit("error", { ...REFUSAL });
+    vi.advanceTimersByTime(ANSWER_TIMEOUT_MS);
+    expect(a.core.error).toEqual(UNANSWERED);
+
+    const z = await sent("private-z");
+    succeed(x.client, "presence-x");
+    succeed(x.client, "presence-y");
+    expect(y.core).toMatchObject({ subscribed: true, error: null });
+    expect(z.core.error).toBeNull();
+  });
+
   it("is not taken for a later refusal", async () => {
     const x = await sent("private-x");
     vi.advanceTimersByTime(ANSWER_TIMEOUT_MS - 1);

@@ -98,8 +98,10 @@ class SharedConnection {
    * success, the rejection belonged to a later one. Kept until then, also
    * when the channel is sent again: an answer that the new subscription waits
    * for may be the late one, and only a further answer tells (SPEC 6.6).
+   * `null` once a subscription that waited behind it ran out of time: that one
+   * was the owner, so nothing is left to pass on. See `_expire()`.
    */
-  private readonly _rejected = new Map<string, PusherChannelError>();
+  private readonly _rejected = new Map<string, PusherChannelError | null>();
   /** Connection errors taken as a rejection, which the holders do not report. */
   private readonly _rejections = new WeakSet<object>();
   /**
@@ -268,7 +270,7 @@ class SharedConnection {
     this._rejected.delete(name);
     // A channel nobody holds was kept for this answer. See `_sweep()`.
     this._sweep();
-    this._rejectOldest(rejection);
+    if (rejection !== null) this._rejectOldest(rejection);
   }
 
   /** Take the oldest subscription without an answer as rejected. */
@@ -324,6 +326,16 @@ class SharedConnection {
     // Every answer ends the limit, so the channel should still wait. A healthy
     // subscription must not be failed by a limit that outlived its answer.
     if (!channel?.subscriptionPending) return;
+    // Reverb answers in order, so if a rejection was taken for a channel that
+    // succeeds after all, it was meant for the oldest one waiting, which runs out
+    // of time first. Passed on later, it would fail a healthy subscription.
+    if (this._awaiting.includes(name)) {
+      for (const [other, rejection] of this._rejected) {
+        if (other === name || rejection === null) continue;
+        this._rejected.set(other, null);
+        break;
+      }
+    }
     // Every time it was sent: an older channel object can send it twice.
     this._awaiting = this._awaiting.filter((each) => each !== name);
     this._expired.add(name);

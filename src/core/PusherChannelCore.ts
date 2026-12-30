@@ -416,6 +416,10 @@ function given<T>(value: T): T {
   return value === null || value === "" ? (undefined as T) : value;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * Whether the own fields of `value` are its content. Those of an iterable, such
+ * as an array, a `Headers` or a `Map`, are not (SPEC 4.14).
+ */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !(Symbol.iterator in value);
 }

@@ -1,4 +1,4 @@
-import { PusherChannelCore } from "../core/PusherChannelCore.js";
+import { PusherChannelCore, isRecord } from "../core/PusherChannelCore.js";
 import { SHELL_INPUTS, SHELL_WC_BINDABLE } from "../wcBindable.js";
 import type {
   ChannelAuthorizer,
@@ -40,7 +40,10 @@ function readXsrfCookie(): string | null {
 
 /** The inputs of one request, as far as the element needs them to tell a change. */
 interface AppliedInputs {
-  /** The attributes that the request was built from, in the order of `REQUEST_ATTRIBUTES`. */
+  /**
+   * The attributes that the request was built from, in the order of
+   * `REQUEST_ATTRIBUTES`. A missing one reads as empty (SPEC 4.15).
+   */
   readonly attributes: string;
   readonly authHeaders: Readonly<Record<string, string>> | null;
   readonly authorizer: ChannelAuthorizer | null;
@@ -55,7 +58,8 @@ function sameHeaders(
   a: Readonly<Record<string, string>> | null,
   b: Readonly<Record<string, string>> | null,
 ): boolean {
-  if (a === null || b === null) return a === b;
+  // A value that is no record of headers is the Core's to refuse, and has no keys to compare.
+  if (!isRecord(a) || !isRecord(b)) return a === b;
   const names = Object.keys(a);
   return names.length === Object.keys(b).length
     && names.every((name) => Object.prototype.hasOwnProperty.call(b, name) && a[name] === b[name]);
@@ -158,7 +162,9 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
 
   get authHeaders(): Readonly<Record<string, string>> | null { return this._authHeaders; }
   set authHeaders(value: Readonly<Record<string, string>> | null) {
-    this._authHeaders = value ? Object.freeze({ ...value }) : null;
+    // A copy of another type, such as `Headers`, would be empty and lose the
+    // headers without an error. The Core reports it instead (SPEC 4.14).
+    this._authHeaders = isRecord(value) ? Object.freeze({ ...value }) : value || null;
     this._schedule();
   }
 
@@ -234,7 +240,7 @@ export class PusherChannel extends HTMLElement implements PusherChannelValues {
       return;
     }
     const inputs: AppliedInputs = {
-      attributes: JSON.stringify(REQUEST_ATTRIBUTES.map((name) => this.getAttribute(name))),
+      attributes: JSON.stringify(REQUEST_ATTRIBUTES.map((name) => this._read(name))),
       authHeaders: this._authHeaders,
       authorizer: this._authorizer,
     };
